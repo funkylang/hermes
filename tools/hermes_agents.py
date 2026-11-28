@@ -705,19 +705,32 @@ def cmd_agents_add(args) -> int:
         actions.append(f"symlinked hermes-agent → {tree}")
 
 
-    # 5.5. Create .bashrc from template
+    # 5.5. Agent .bashrc from template. useradd -m ALWAYS installs the stock
+    # /etc/skel/.bashrc first, so "missing" never happens — replace the stock
+    # copy with our template, but leave an already-customized .bashrc alone.
     bashrc_path = Path(f"/home/{name}/.bashrc")
-    if not bashrc_path.exists():
-        template_bashrc = Path("/home/agents/templates/.bashrc")
-        if template_bashrc.exists():
-            try:
-                bashrc_text = template_bashrc.read_text(encoding="utf-8")
-                # Substitute placeholders
-                bashrc_text = bashrc_text.replace("TEMPLATE_AGENT_USERNAME", name)
-                bashrc_path.write_text(bashrc_text, encoding="utf-8")
-                actions.append(".bashrc created from template")
-            except OSError as exc:
-                print(f"Warning: Failed to create .bashrc: {exc}", file=sys.stderr)
+    template_bashrc = Path("/home/agents/templates/.bashrc")
+    if template_bashrc.exists():
+        try:
+            tpl_text = template_bashrc.read_text(encoding="utf-8")
+            tpl_text = tpl_text.replace("TEMPLATE_AGENT_USERNAME", name)
+            current = (
+                bashrc_path.read_text(encoding="utf-8", errors="replace")
+                if bashrc_path.exists() else None
+            )
+            skel_text = None
+            skel_src = Path("/etc/skel/.bashrc")
+            if skel_src.exists():
+                skel_text = skel_src.read_text(encoding="utf-8", errors="replace")
+            if current == tpl_text:
+                actions.append(".bashrc already from template — kept")
+            elif current is None or current == skel_text:
+                bashrc_path.write_text(tpl_text, encoding="utf-8")
+                actions.append(".bashrc installed from template (replaced stock /etc/skel copy)")
+            else:
+                actions.append(f".bashrc customised — kept (template at {template_bashrc})")
+        except OSError as exc:
+            print(f"Warning: .bashrc template step failed: {exc}", file=sys.stderr)
 
     # 6. Fix ownership: ensure all created files belong to the agent (not root)
     # The agent needs write access to .hermes and launcher dirs
