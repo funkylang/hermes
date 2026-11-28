@@ -1,0 +1,22 @@
+# agent-config.example.yaml — TEMPLATE for real_server_test.py
+#
+# real_server_test.py reads model.base_url and model.default (and optionally
+# model.api_key / model.key_env) from this file to know which server to hit.
+# The whole file is also handed to the prompt builder, so you can paste a full
+# config if you want memory/skills/etc. reflected in the test prompt.
+#
+# SETUP: copy this to agent-config.yaml and fill it in:
+#     cp frontend/tests/agent-config.example.yaml frontend/tests/agent-config.yaml
+#
+# NOTE (security): agent-config.yaml is NOT committed to git (it holds your
+# local endpoint + credentials). Keep it local. This example stays placeholder-only.
+
+model:
+  # URL of the OpenAI-compatible server (llama-server, vLLM, ...). No trailing slash.
+  base_url: http://127.0.0.1:8080
+  # Model id as the server knows it.
+  default: your-model-id
+  # Only needed if the server requires auth. Leave unset for a local llama-server.
+  # api_key: sk-...
+  # ... or read the key from an environment variable named by key_env:
+  # key_env: OPENAI_API_KEY
