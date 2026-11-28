@@ -555,7 +555,12 @@ def cmd_agents_add(args) -> int:
 
     # Pass args.name (original case) so the agent's display name survives the
     # sudo round-trip; the second run re-derives the lowercase username itself.
-    if not _escalate_sudo(["add", args.name, "--tier", args.tier]):
+    escalate_args = ["add", args.name, "--tier", args.tier]
+    if args.from_agent:
+        escalate_args += ["--from", args.from_agent]
+    if args.sudo:
+        escalate_args.append("--sudo")
+    if not _escalate_sudo(escalate_args):
         # execv will not return on success; we failed to escalate
         print("hermes-agents add requires root privileges.", file=sys.stderr)
         return 1
@@ -568,8 +573,9 @@ def cmd_agents_add(args) -> int:
     # display_name already set from args.name above - preserve original casing
     actions = []
 
-    # 1. Unix user (idempotent). Intentionally NOT a sudoer — agents need root
-    #    only for install/deployment work, which the managing operator decides.
+    # 1. Unix user (idempotent). By default NOT a sudoer — agents need root
+    #    only for install/deployment work, which the managing operator decides;
+    #    --sudo opts an agent in explicitly.
     import pwd as _pwd
     try:
         _pwd.getpwnam(name)
@@ -582,8 +588,18 @@ def cmd_agents_add(args) -> int:
         if proc.returncode != 0:
             print(f"useradd failed: {proc.stderr.strip()}", file=sys.stderr)
             return 1
-        actions.append(f"created user '{name}' (group agents, home /home/{name}; "
-                       f"not a sudoer)")
+        actions.append(
+            f"created user '{name}' (group agents, home /home/{name}; "
+            f"{'sudoer' if args.sudo else 'not a sudoer'})")
+
+    # Optional sudo membership — idempotent, also applies to existing users.
+    if args.sudo:
+        proc = subprocess.run(
+            ["usermod", "-aG", "sudo", name], capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"usermod failed: {proc.stderr.strip()}", file=sys.stderr)
+            return 1
+        actions.append(f"agent '{name}' is in the sudo group")
 
     # 2. Launcher.
     launcher_dir = Path(f"/home/{name}/.local/bin")
@@ -880,7 +896,7 @@ def main(argv=None) -> int:
       other agents' process state.
       Options: none.
 
-  add NAME [--tier {prod,testing}] [--from AGENT]
+  add NAME [--tier {prod,testing}] [--from AGENT] [--sudo]
       Create a new agent out-of-the-box. Requires root (sudo).
       Idempotent: re-running keeps existing pieces and reports what was done.
         NAME                 agent name: lowercase letters, digits, hyphens;
@@ -958,6 +974,9 @@ notes:
         "--from", dest="from_agent", metavar="AGENT",
         help="Template agent whose config.yaml to copy "
              "(default: first agent on the target tier)")
+    p_add.add_argument(
+        "--sudo", action="store_true",
+        help="Add the new agent to the sudo group (default: not a sudoer)")
     p_add.set_defaults(func=cmd_agents_add)
 
     p_delete = sub.add_parser(
