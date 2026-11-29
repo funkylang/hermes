@@ -249,41 +249,4 @@ def load_frontend_config() -> dict:
 # ── Standalone check ─────────────────────────────────────────────────────
 
 
-def main() -> int:
-    """Verify the bridge end-to-end: build a prompt, show structure summary."""
-    ctx = PromptContext(
-        model="prompt-bridge-check",
-        hermes_home=Path.home() / ".hermes",
-        cwd=str(Path.cwd()),
-        session_id="bridge-self-check",
-        valid_tool_names={"memory", "skill_view", "terminal"},
-        config=load_frontend_config(),
-    )
-    builder = SessionPromptBuilder(ctx)
-    prompt = builder.system_prompt
-    print(f"[prompt_bridge] OK — system prompt: {len(prompt)} chars")
-
-    checks = {
-        "identity": "Fortuna Superhermes" in prompt or "Superhermes" in prompt,
-        "memory_section": "MEMORY" in prompt,
-        "skills_index": "skill_view" in prompt or "Skills" in prompt,
-        "environment": "environment" in prompt.lower(),
-    }
-    for name, ok in checks.items():
-        print(f"[prompt_bridge]   {'ok' if ok else 'MISSING'}  {name}")
-
-    # Wire-format smoke check (no network).
-    kw = build_api_kwargs(
-        "chat_completions", "test-model", [{"role": "user", "content": "hi"}],
-    )
-    print(f"[prompt_bridge] chat_completions kwargs keys: {sorted(kw.keys())}")
-    ak = build_api_kwargs("anthropic_messages", "test-model", [
-        {"role": "system", "content": "sys"},
-        {"role": "user", "content": "hi"},
-    ])
-    print(f"[prompt_bridge] anthropic kwargs keys: {sorted(ak.keys())}")
-    return 0 if all(checks.values()) else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+# ── Standalone check removed — use tests/test_prompt_bridge.py instead ──
