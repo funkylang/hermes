@@ -582,7 +582,8 @@ def cmd_agents_add(args) -> int:
         actions.append(f"user '{name}' already exists — kept")
     except KeyError:
         proc = subprocess.run(
-            ["useradd", "-m", "-g", "agents", "-c", display_name, name],
+            ["useradd", "-m", "-g", "agents", "-s", "/bin/bash",
+             "-c", display_name, name],
             capture_output=True, text=True,
         )
         if proc.returncode != 0:
