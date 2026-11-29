@@ -362,7 +362,10 @@ class StreamDeliveryMixin:
         if kind != ACTIVE_CLI.header_kind:
             # Reasoning → anything else: flush now while reasoning content is still current,
             # capturing it into reasoning_text for later steering delivery.
-            if ACTIVE_CLI.header_kind == LineKind.REASONING:
+            # Response → ToolCall: the stream buffer may hold a partial response line (no
+            # trailing newline yet); flush it so it renders in its own box and cannot be
+            # glued onto the first tool-argument line by the shared-buffer concat below.
+            if ACTIVE_CLI.header_kind in (LineKind.REASONING, LineKind.RESPONSE):
                 self.flush_stream_event()
 
             print_header_line(kind, title=title)
