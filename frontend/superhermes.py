@@ -54,6 +54,7 @@ class Superhermes:
 
         self.exiting = False
         self.agent_streaming = False
+        self._prev_stream_colour = None  # outer colour restored at stream end
         self.io_obj = None  # set in run() so on_submit can register the socket
 
         # ── AI backend setup ────────────────────────────────────────
@@ -79,8 +80,11 @@ class Superhermes:
         self.ai_sock = None
         self.ai_phase = None          # "connecting" | "connected" | None
         self.ai_pending_request = None  # bytes to send when connected
-        self.ai_buffer = b""          # accumulated raw response bytes
+        self.ai_buffer = b""          # accumulated raw body bytes (post-headers)
         self.ai_sse_line_buf = ""     # partial SSE line across recv boundaries
+        self.ai_headers_parsed = False  # one-shot header-parse latch per request
+        self.ai_is_chunked = False    # Transfer-Encoding: chunked?
+        self.ai_content_length = None # Content-Length, or None
 
     # ── Rendering ────────────────────────────────────────────────────────
 
@@ -106,37 +110,37 @@ class Superhermes:
 
     # Streaming agent output: append tokens to current output line.
     def _stream_agent_token(self, delta_text):
+        """Stream a token using word-safe wrapping."""
         win = self.output_win
-        prev = win.draw_colour
-        win.draw_colour = BLUE_LIGHT
-        try:
-            if not getattr(self, "_stream_started", False):
-                # First token: write the "[Agent] " label, then start the line.
-                win.print("[Agent] ")
-                self._stream_started = True
-            # Append at current position; Terminal.print tracks wrapping/scrolling
-            # in its model so later writes land in the right place.
-            with self.term.lock:
-                self.term.print(delta_text)
-                win.row, win.col = self.term.row, self.term.col
-        finally:
-            win.draw_colour = prev
+        if not getattr(self, "_stream_started", False):
+            # First token: keep the window on BLUE_LIGHT for the WHOLE stream.
+            # Restoring it per-token would leave draw_colour=None when
+            # finish_wrapped() flushes the held-back tail at stream end —
+            # that text would render in the default colour instead of blue.
+            self._prev_stream_colour = win.draw_colour
+            win.draw_colour = BLUE_LIGHT
+            win.print("[Agent] ")
+            self._stream_started = True
+        win.print_wrapped(delta_text)
 
     def _finish_agent_stream(self):
-        """End the streaming response line (also flushes any final SSE fragment)."""
-        # Flush a trailing partial line before finishing (the server does not
+        """End the streaming response, flushing any remaining wrapped text."""
+        # Flush a trailing partial SSE line before finishing (the server does not
         # always terminate the last SSE event with a newline).
         if self.ai_sse_line_buf.strip():
             self._process_sse_lines(self.ai_sse_line_buf + "\n")
         if getattr(self, "_stream_started", False):
             win = self.output_win
-            win.println("")  # ends the [Agent] line within the band's scroll region
+            # draw_colour is still BLUE_LIGHT here (set at stream start), so
+            # the final flush continues in the stream's colour.
+            win.finish_wrapped()
+            win.draw_colour = getattr(self, "_prev_stream_colour", None)
         self._stream_started = False
         self.agent_streaming = False
         self.draw_status("ready")
 
     def print_error(self, text):
-        self._print_output("[Error] " + text, 31)  # red-ish
+        self._print_output("[Error] " + text, (220, 60, 60))  # red
 
     def _print_output(self, text, colour):
         win = self.output_win
@@ -163,6 +167,10 @@ class Superhermes:
         kwargs = pb.build_api_kwargs(
             "chat_completions", self.model, messages, base_url=self.base_url
         )
+        # Frontend requirement: we render streamed tokens (print_wrapped), so
+        # always request SSE. The upstream transport doesn't take stream as a
+        # param, so set it on the wire payload directly.
+        kwargs["stream"] = True
         body = json.dumps(kwargs).encode("utf-8")
 
         lines = [
@@ -195,6 +203,9 @@ class Superhermes:
         self.ai_sock = sock
         self.ai_buffer = b""
         self.ai_sse_line_buf = ""
+        self.ai_headers_parsed = False
+        self.ai_is_chunked = False
+        self.ai_content_length = None
         self.agent_streaming = True
         self._stream_started = False
         self.draw_status("thinking...")
@@ -295,59 +306,92 @@ class Superhermes:
         # Store only the partial remainder back in the buffer.
         self.ai_sse_line_buf = partial
 
-    def _extract_body(self):
-        """Split HTTP headers from body. Handles both chunked and regular encoding."""
+    def _find_header_end(self):
+        """Index just past the header/body separator, or None if incomplete."""
         # Try \r\n\r\n first, then \n\n as fallback
-        if b"\r\n\r\n" in self.ai_buffer:
-            sep = b"\r\n\r\n"
-        elif b"\n\n" in self.ai_buffer:
-            sep = b"\n\n"
-        else:
-            return b""  # Headers not complete yet
+        idx = self.ai_buffer.find(b"\r\n\r\n")
+        if idx >= 0:
+            return idx + 4
+        idx = self.ai_buffer.find(b"\n\n")
+        if idx >= 0:
+            return idx + 2
+        return None
 
-        sep_idx = self.ai_buffer.index(sep)
-        header_end = sep_idx + len(sep)
-        raw_headers = self.ai_buffer[:sep_idx].decode("utf-8", errors="replace")
-        body_start = header_end
+    def _extract_body(self):
+        """Incrementally parse the HTTP response body from the byte stream.
 
-        # Check status code for errors
-        status_line = raw_headers.split("\r\n")[0] if raw_headers else ""
-        if any(code in status_line for code in ["400", "401", "403", "404", "429", "500"]):
-            self.print_error(f"Server error: {status_line}")
-            self._finish_agent_stream()
-            self.ai_sock.close()
-            self.ai_sock = None
-            return b""
+        Headers are parsed exactly once; afterwards every call decodes more of
+        the body from self.ai_buffer (chunked or Content-Length framing) and
+        returns the newly available bytes (or b"" while more data is needed).
+        Scanning for the header separator on every call would misparse SSE
+        payloads, which contain their own blank-line sequences.
+        """
+        if not self.ai_headers_parsed:
+            header_end = self._find_header_end()
+            if header_end is None:
+                return b""  # Headers not complete yet
+            raw_headers = self.ai_buffer[:header_end].decode("utf-8", errors="replace")
+            self.ai_headers_parsed = True
+            self.ai_buffer = self.ai_buffer[header_end:]  # body-only from now on
 
-        is_chunked = "chunked" in raw_headers.lower()
+            # Check status code for errors
+            status_line = raw_headers.split("\r\n")[0] if raw_headers else ""
+            if any(code in status_line for code in ["400", "401", "403", "404", "429", "500"]):
+                self.print_error(f"Server error: {status_line}")
+                self._finish_agent_stream()
+                try:
+                    if self.ai_sock:
+                        self.ai_sock.close()
+                except OSError:
+                    pass
+                self.ai_sock = None
+                return b""
 
-        if is_chunked:
-            # Decode chunked transfer encoding
-            body_data = self.ai_buffer[body_start:]
+            self.ai_is_chunked = "chunked" in raw_headers.lower()
+            self.ai_content_length = None
+            for line in raw_headers.splitlines():
+                if line.lower().startswith("content-length:"):
+                    try:
+                        self.ai_content_length = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        pass
+
+        # From here on ai_buffer holds only body bytes.
+        if self.ai_is_chunked:
+            # Decode as many complete chunks as are available.
+            body_data = self.ai_buffer
             decoded = b""
             while True:
                 header_end_idx = body_data.find(b"\r\n")
                 if header_end_idx < 0:
-                    break  # Incomplete chunk
+                    break  # Incomplete chunk size line
                 size_token = body_data[:header_end_idx].split(b";")[0]
                 try:
                     size = int(size_token, 16)
                 except ValueError:
-                    break
+                    break  # Garbage — leave for error handling upstream
                 payload_end = header_end_idx + 2 + size
                 if len(body_data) < payload_end + 2:
-                    break  # Incomplete chunk
+                    break  # Incomplete chunk payload
                 decoded += body_data[header_end_idx + 2 : payload_end]
                 body_data = body_data[payload_end + 2:]
                 if size == 0:
-                    break
+                    break  # Terminal chunk
             self.ai_buffer = body_data  # Keep any remaining bytes
             return decoded
-        else:
-            # Regular encoding — return all available body bytes
-            body = self.ai_buffer[body_start:]
-            self.ai_buffer = b""
+
+        # Regular (Content-Length) or connection-close framing.
+        if self.ai_content_length is not None:
+            if len(self.ai_buffer) < self.ai_content_length:
+                return b""  # Incomplete — wait for the rest
+            body = self.ai_buffer[:self.ai_content_length]
+            self.ai_buffer = self.ai_buffer[self.ai_content_length:]
             return body
+        # No length advertised: hand over what we have (final bytes come with
+        # connection close; the handler finishes on CLOSED).
+        body = self.ai_buffer
+        self.ai_buffer = b""
+        return body
 
     # ── Input handling ───────────────────────────────────────────────────
 
