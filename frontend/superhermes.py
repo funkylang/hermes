@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/home/agents/workspace/hermes/repo/.venv/bin/python
 """superhermes.py — the per-agent TUI frontend.
 
 Architecture (one event loop, single-threaded):
