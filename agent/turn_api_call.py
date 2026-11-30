@@ -154,6 +154,9 @@ def perform_api_call(
         thinking_spinner = stop_thinking_spinner(agent, thinking_spinner)
         agent._clear_steering_wait_markers()
         _retry.restart_with_redirected_messages = True
+        # Steering restarts are forward progress (fresh user input in the transcript), not a
+        # re-issue of the same logical iteration: the runaway-restart bound must reset on them.
+        _retry.restart_from_steering_wait = True
         return _verdict("break")
     return _verdict("fallthrough")
 

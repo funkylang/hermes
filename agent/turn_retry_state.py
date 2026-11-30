@@ -58,3 +58,8 @@ class TurnRetryState:
     # A user correction cancelled the in-flight request: append a role-safe checkpoint +
     # user message, rebuild the payload, and retry the same logical iteration.
     restart_with_redirected_messages: bool = False
+    # The redirect restart was triggered by steering wait completion (fresh user input).
+    # Unlike error-recovery redirects, this is forward progress and should not consume
+    # the restart budget — resetting restart_count prevents steering storms from hitting
+    # the limit when the user interrupts repeatedly before a response completes.
+    restart_from_steering_wait: bool = False

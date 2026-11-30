@@ -418,7 +418,15 @@ def apply_retry_restarts(
         )
 
     if _retry.restart_with_redirected_messages:
-        restart_count += 1
+        if _retry.restart_from_steering_wait:
+            # Steering wait: fresh user input is already in the transcript (handle_stream_event
+            # appended the wire rows), so this restart is forward progress, not a re-issue of
+            # the same logical iteration. Reset the runaway-restart bound instead of spending
+            # it — otherwise rapid user steering before any response completes ends the turn
+            # on the (max_retries + 1)th steer with the last steering message unanswered.
+            restart_count = 0
+        else:
+            restart_count += 1
         if restart_count > max_retries:
             # A redirect/interrupt keeps re-arming this flag: stop refunding the iteration
             # budget and re-issuing the same logical iteration, or a runaway turn holds the
@@ -435,6 +443,7 @@ def apply_retry_restarts(
         api_call_count -= 1
         agent.iteration_budget.refund()
         _retry.restart_with_redirected_messages = False
+        _retry.restart_from_steering_wait = False
         return _verdict("continue")
 
     if interrupted:

@@ -6,4 +6,4 @@
 # printed in the startup banner and `hermes --version` so a deployed tree — which has
 # no .git, being content-based — can identify the exact build it runs.
 
-FORK_VERSION = "2026-11-29 10:57:21 Flush pending response text before drawing tool-call headers"
+FORK_VERSION = "2026-11-30 11:32:41 Steering restarts reset redirect-restart budget"
