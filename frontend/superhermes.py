@@ -1,44 +1,46 @@
 #!/usr/bin/env python3
-"""superhermes.py — the per-agent TUI frontend (simple working version).
+"""superhermes.py — the per-agent TUI frontend.
 
 Architecture (one event loop, single-threaded):
   - pyterm.Terminal   terminal lifecycle + output rendering (position model)
   - pyterm.Window     output band: append-only scrollback-style message stream
   - pyterm.Editor     input line at the bottom of the screen
   - pyterm.KeyScanner raw stdin bytes -> symbolic keys (Funky-derived parser)
-  - io_object         the event loop: get_events() multiplexes stdin and will
-                      host the AI socket next
-
-The AI backend is a placeholder (echo bot) for now. The socket/SSE client
-from tests/real_server_test.py will be folded into this same loop later.
+  - io_object         the event loop: get_events() multiplexes stdin AND the
+                      AI socket in one select() call
 
 Run:  python3 frontend/superhermes.py     (from the hermes repo root, any TTY)
 Quit: Ctrl-C or /quit
 """
 
+import atexit
+import json
 import os
+import socket
 import sys
+from pathlib import Path
+from urllib.parse import urlparse
 
 # pyterm lives in its own repo; import from there during development.
 sys.path.insert(0, "/home/agents/workspace/pyterm/repo")
-# frontend modules (io_object, later prompt_bridge).
+# frontend modules (io_object, prompt_bridge).
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from io_object import IoObject, get_events            # noqa: E402
 from pyterm import Terminal, KeyScanner, Editor       # noqa: E402
 from pyterm import CYAN_LIGHT, BLUE_LIGHT, WHITE, GREY  # noqa: E402
 from pyterm.keys import Key                           # noqa: E402
+import prompt_bridge as pb                            # noqa: E402
 
 
 class Superhermes:
-    """The application: owns layout, event loop and (placeholder) backend."""
+    """The application: owns layout, event loop and AI backend."""
 
     def __init__(self):
         # Register cursor-exit handler BEFORE creating the Terminal so that,
         # under atexit's LIFO order, it runs LAST — after pyterm's cleanup
         # (which homes the cursor via its scroll-region reset). It reads
         # self.output_win/self.height at call time, so they'll exist by then.
-        import atexit
         atexit.register(self._leave_cursor_after_content)
 
         self.term = Terminal()
@@ -50,21 +52,45 @@ class Superhermes:
                              submit_callback=self.on_submit)
         self.scanner = KeyScanner()
 
-        self.messages = []
         self.exiting = False
+        self.agent_streaming = False
+        self.io_obj = None  # set in run() so on_submit can register the socket
+
+        # ── AI backend setup ────────────────────────────────────────
+        cfg = pb.load_frontend_config()
+        model_cfg = cfg.get("model", {}) or {}
+        self.model = model_cfg.get("default", "")
+        self.base_url = (model_cfg.get("base_url") or "").rstrip("/")
+        api_key = model_cfg.get("api_key") or ""
+        key_env = model_cfg.get("key_env") or ""
+        self.api_key = api_key or os.environ.get(key_env, "")
+
+        ctx = pb.PromptContext(
+            model=self.model,
+            hermes_home=Path.home() / ".hermes",
+            cwd=str(Path.cwd()),
+            config=cfg,
+            session_id="superhermes-session",
+            valid_tool_names={"memory"},
+        )
+        self.system_prompt = pb.SessionPromptBuilder(ctx).system_prompt
+
+        # AI socket state (one request at a time)
+        self.ai_sock = None
+        self.ai_phase = None          # "connecting" | "connected" | None
+        self.ai_pending_request = None  # bytes to send when connected
+        self.ai_buffer = b""          # accumulated raw response bytes
+        self.ai_sse_line_buf = ""     # partial SSE line across recv boundaries
 
     # ── Rendering ────────────────────────────────────────────────────────
 
     def draw_header(self):
-        # The welcome line is a message in the stream (row 1 is the top of the
-        # output band), so it scrolls away naturally like everything else.
         self.term.clear_screen()
         self.output_win.activate()
         self._print_output("superhermes", WHITE)
-        self._print_output("(echo backend — type /quit to exit)", GREY)
+        self._print_output(f"(model: {self.model})", GREY)
 
     def draw_status(self, text):
-        # Status bar: one physical row under the input line.
         self.term.put("", 1, self.height)
         self.term.clear_line()
         self.term.set_draw_colour(GREY)
@@ -75,10 +101,44 @@ class Superhermes:
         self._print_output("[You] " + text, CYAN_LIGHT)
 
     def print_agent_message(self, text):
+        """Print a complete agent message (non-streamed response)."""
         self._print_output("[Agent] " + text, BLUE_LIGHT)
 
+    # Streaming agent output: append tokens to current output line.
+    def _stream_agent_token(self, delta_text):
+        win = self.output_win
+        prev = win.draw_colour
+        win.draw_colour = BLUE_LIGHT
+        try:
+            if not getattr(self, "_stream_started", False):
+                # First token: write the "[Agent] " label, then start the line.
+                win.print("[Agent] ")
+                self._stream_started = True
+            # Append at current position; Terminal.print tracks wrapping/scrolling
+            # in its model so later writes land in the right place.
+            with self.term.lock:
+                self.term.print(delta_text)
+                win.row, win.col = self.term.row, self.term.col
+        finally:
+            win.draw_colour = prev
+
+    def _finish_agent_stream(self):
+        """End the streaming response line (also flushes any final SSE fragment)."""
+        # Flush a trailing partial line before finishing (the server does not
+        # always terminate the last SSE event with a newline).
+        if self.ai_sse_line_buf.strip():
+            self._process_sse_lines(self.ai_sse_line_buf + "\n")
+        if getattr(self, "_stream_started", False):
+            win = self.output_win
+            win.println("")  # ends the [Agent] line within the band's scroll region
+        self._stream_started = False
+        self.agent_streaming = False
+        self.draw_status("ready")
+
+    def print_error(self, text):
+        self._print_output("[Error] " + text, 31)  # red-ish
+
     def _print_output(self, text, colour):
-        # Window carries its own draw_colour: set it, write, restore to None.
         win = self.output_win
         prev = win.draw_colour
         win.draw_colour = colour
@@ -87,31 +147,231 @@ class Superhermes:
         finally:
             win.draw_colour = prev
 
-    # ── Backend (placeholder — replaced by real server client later) ─────
+    # ── AI backend ───────────────────────────────────────────────────────
 
-    def agent_reply(self, text):
-        """Placeholder backend: echoes. The real HTTP/SSE client folds into
-        this same event loop as the next step."""
-        return f"You said: {text}"
+    def start_ai_request(self, user_text):
+        """Create non-blocking socket to AI server, queue request."""
+        url = urlparse(self.base_url)
+        host = url.hostname or "localhost"
+        port = url.port or 80
+        path = (url.path.rstrip("/") if url.path else "") + "/v1/chat/completions"
+
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+        kwargs = pb.build_api_kwargs(
+            "chat_completions", self.model, messages, base_url=self.base_url
+        )
+        body = json.dumps(kwargs).encode("utf-8")
+
+        lines = [
+            f"POST {path} HTTP/1.1",
+            f"Host: {host}:{port}",
+            "Content-Type: application/json",
+            "Accept: text/event-stream, application/json",
+            "Connection: close",
+        ]
+        if self.api_key:
+            auth_val = "Bearer " + self.api_key
+            lines.append("Authorization: " + auth_val)
+        lines.append(f"Content-Length: {len(body)}")
+        lines.append("")
+        http_request = ("\r\n".join(lines).encode("utf-8") + b"\r\n" + body)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setblocking(False)
+
+        try:
+            sock.connect((host, port))
+            # Connect completed immediately (rare for localhost)
+            self.ai_phase = "connected"
+            sock.sendall(http_request)
+        except BlockingIOError:
+            # Non-blocking connect in progress — io_object will detect completion
+            self.ai_phase = "connecting"
+            self.ai_pending_request = http_request
+
+        self.ai_sock = sock
+        self.ai_buffer = b""
+        self.ai_sse_line_buf = ""
+        self.agent_streaming = True
+        self._stream_started = False
+        self.draw_status("thinking...")
+
+    def _ai_read_handler(self, io_obj, fd_id, data):
+        """Called by get_events() when AI socket is ready (connect or data)."""
+        events = []
+
+        # Handle connect completion: data=None means the socket just became writable/connected
+        if data is None and self.ai_phase == "connecting":
+            # io_object already checked SO_ERROR; we get here only on success
+            self.ai_phase = "connected"
+            # Sync phase to io_obj so it watches for READABILITY next time, not writability
+            io_obj.contexts["ai"]["phase"] = "connected"
+            if self.ai_pending_request:
+                try:
+                    self.ai_sock.sendall(self.ai_pending_request)
+                    self.ai_pending_request = None
+                except (BlockingIOError, OSError) as e:
+                    events.append(("AI_ERROR", "ai", f"send failed: {e}"))
+            return events
+
+        # No data (empty recv) = connection closed by server (Connection: close).
+        # Flush any trailing partial SSE line, then finish.
+        if not data:
+            if self.agent_streaming:
+                self._finish_agent_stream()
+                events.append(("AI_DONE", "ai", None))
+            return events
+
+        # Process incoming bytes: HTTP headers + SSE stream or JSON body
+        self.ai_buffer += data
+        body_bytes = self._extract_body()
+        if not body_bytes:
+            return events  # Still waiting for more data
+
+        # Detect response format: SSE stream ("data:" lines) vs single JSON object
+        if body_bytes.lstrip().startswith(b"data:") or b"\ndata:" in body_bytes:
+            # SSE streaming mode: parse "data:" event lines
+            sse_text = body_bytes.decode("utf-8", errors="replace")
+            self.ai_sse_line_buf += sse_text
+            self._process_sse_lines(self.ai_sse_line_buf)
+            if "[DONE]" in sse_text:
+                self._finish_agent_stream()
+                events.append(("AI_DONE", "ai", None))
+        else:
+            # Non-streamed JSON response: parse complete answer directly
+            try:
+                parsed = json.loads(body_bytes.decode("utf-8", errors="replace"))
+                content_parts = []
+                for choice in parsed.get("choices", []):
+                    msg = choice.get("delta") or choice.get("message") or {}
+                    if msg.get("content"):
+                        content_parts.append(msg["content"])
+                answer_text = "".join(content_parts).strip()
+                if answer_text:
+                    self.print_agent_message(answer_text)
+                else:
+                    self.print_error("Empty response from server")
+            except json.JSONDecodeError as e:
+                self.print_error(f"Failed to parse response: {str(e)[:50]}")
+            # Mark as done regardless
+            if self.agent_streaming:
+                self._finish_agent_stream()
+                events.append(("AI_DONE", "ai", None))
+
+        return events
+
+    def _process_sse_lines(self, line_buf):
+        """Consume complete (newline-terminated) SSE lines from the buffer.
+
+        Leaves any trailing partial line in self.ai_sse_line_buf for the next
+        round or for flushing on EOF.
+        """
+        # Only process up to the last newline; anything after it is a partial
+        # line that may still grow on the next recv.
+        last_nl = line_buf.rfind("\n")
+        if last_nl < 0:
+            return  # No complete line yet; buffer holds the partial
+
+        complete, partial = line_buf[: last_nl + 1], line_buf[last_nl + 1 :]
+        for raw_line in complete.splitlines():
+            line = raw_line.strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                chunk = json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+            for choice in chunk.get("choices", []):
+                delta = (choice.get("delta") or {}).get("content")
+                if delta:
+                    self._stream_agent_token(delta)
+
+        # Store only the partial remainder back in the buffer.
+        self.ai_sse_line_buf = partial
+
+    def _extract_body(self):
+        """Split HTTP headers from body. Handles both chunked and regular encoding."""
+        # Try \r\n\r\n first, then \n\n as fallback
+        if b"\r\n\r\n" in self.ai_buffer:
+            sep = b"\r\n\r\n"
+        elif b"\n\n" in self.ai_buffer:
+            sep = b"\n\n"
+        else:
+            return b""  # Headers not complete yet
+
+        sep_idx = self.ai_buffer.index(sep)
+        header_end = sep_idx + len(sep)
+        raw_headers = self.ai_buffer[:sep_idx].decode("utf-8", errors="replace")
+        body_start = header_end
+
+        # Check status code for errors
+        status_line = raw_headers.split("\r\n")[0] if raw_headers else ""
+        if any(code in status_line for code in ["400", "401", "403", "404", "429", "500"]):
+            self.print_error(f"Server error: {status_line}")
+            self._finish_agent_stream()
+            self.ai_sock.close()
+            self.ai_sock = None
+            return b""
+
+        is_chunked = "chunked" in raw_headers.lower()
+
+        if is_chunked:
+            # Decode chunked transfer encoding
+            body_data = self.ai_buffer[body_start:]
+            decoded = b""
+            while True:
+                header_end_idx = body_data.find(b"\r\n")
+                if header_end_idx < 0:
+                    break  # Incomplete chunk
+                size_token = body_data[:header_end_idx].split(b";")[0]
+                try:
+                    size = int(size_token, 16)
+                except ValueError:
+                    break
+                payload_end = header_end_idx + 2 + size
+                if len(body_data) < payload_end + 2:
+                    break  # Incomplete chunk
+                decoded += body_data[header_end_idx + 2 : payload_end]
+                body_data = body_data[payload_end + 2:]
+                if size == 0:
+                    break
+            self.ai_buffer = body_data  # Keep any remaining bytes
+            return decoded
+        else:
+            # Regular encoding — return all available body bytes
+            body = self.ai_buffer[body_start:]
+            self.ai_buffer = b""
+            return body
 
     # ── Input handling ───────────────────────────────────────────────────
 
     def on_submit(self, text):
-        """Editor callback: user pressed RETURN with non-empty input."""
         if text == "/quit":
             self.exiting = True
             return
-        self.messages.append(("user", text))
         self.print_user_message(text)
-        reply = self.agent_reply(text)
-        self.messages.append(("agent", reply))
-        self.print_agent_message(reply)
+        if not self.agent_streaming:
+            self.start_ai_request(text)
+            self._register_ai_socket()
+
+    def _register_ai_socket(self):
+        """Register the AI socket with the io object for event handling."""
+        if not self.ai_sock or self.io_obj is None:
+            return
+        io = self.io_obj
+        io.fds["ai"] = self.ai_sock.fileno()
+        io.contexts["ai"] = {"sock": self.ai_sock, "phase": self.ai_phase}
+        io.read_jobs.append(("ai", self._ai_read_handler))
 
     # ── Main loop ────────────────────────────────────────────────────────
 
     def run(self):
-        # Leave conversation content on screen (no alternate screen); put the
-        # shell prompt right after it instead of over the top of the chat.
         self.term.restore_cursor = False
 
         self.draw_header()
@@ -121,46 +381,69 @@ class Superhermes:
         self.editor.focus()
 
         io_obj = IoObject()
+        self.io_obj = io_obj  # expose to on_submit for socket registration
         try:
             while not self.exiting:
                 io_obj, events = get_events(io_obj, timeout=0.1)
-                if io_obj is None:   # exit_program was requested
+                if io_obj is None:
                     break
+                # Sync the live io_obj so socket registration mutates the object
+                # that will be cloned by the next get_events() call. The inner
+                # context dicts are shared by reference across clones, so phase
+                # updates in _ai_read_handler persist between iterations.
+                self.io_obj = io_obj
 
                 changed = False
                 for event_type, fd_id, data in events:
-                    if event_type != "KEY":
-                        continue    # socket events arrive here later
-                    for key in self.scanner.feed(data):
-                        if key == Key.CTRL_C:
-                            self.exiting = True
-                            break
-                        # NB: handle_key must ALWAYS be called — never guard it
-                        # behind `changed or ...` (short-circuit skips keys).
-                        c, _s = self.editor.handle_key(key)
-                        changed = changed or c
+                    if event_type == "KEY":
+                        for key in self.scanner.feed(data):
+                            if key == Key.CTRL_C:
+                                self.exiting = True
+                                break
+                            # NB: handle_key must ALWAYS be called — never guard
+                            # it behind `changed or ...` (short-circuit bug).
+                            c, _s = self.editor.handle_key(key)
+                            changed = changed or c
+
+                    elif event_type == "AI_DONE":
+                        # Response complete: detach the socket from io_object
+                        # so it stops being watched, and close it (idempotent).
+                        try:
+                            if "ai" in io_obj.fds:
+                                del io_obj.fds["ai"]
+                            if "ai" in io_obj.contexts:
+                                del io_obj.contexts["ai"]
+                            io_obj.read_jobs = [r for r in io_obj.read_jobs if r[0] != "ai"]
+                        except (AttributeError, KeyError):
+                            pass
+                        if self.ai_sock:
+                            try:
+                                self.ai_sock.close()
+                            except OSError:
+                                pass
+                            self.ai_sock = None
 
                 if changed:
                     self.editor.render()
         except KeyboardInterrupt:
             pass
         finally:
+            if self.ai_sock:
+                try:
+                    self.ai_sock.close()
+                except OSError:
+                    pass
             self.editor.blur()
-            self.term.exit()        # restore termios
+            self.term.exit()
 
     def _leave_cursor_after_content(self):
-        """atexit (runs last): clear the editor/status rows and place the
-        cursor on the first empty row after the conversation, so the shell
-        prompt continues after the chat instead of over its top."""
-        # Defensive: if we crash before setup finishes there is nothing to do.
+        """atexit (runs last): clear editor/status rows; place cursor after content."""
         if not getattr(self, "output_win", None):
             return
-        # Erase the editor (height-1) and status (height) rows.
         for row in (self.height - 1, self.height):
             self.term.write_raw(f"\x1b[{row};1H\x1b[2K")
-        # Place the cursor on the first empty row after the content.
         row = self.output_win.row
-        if row >= self.height:      # band full — drop onto the input row
+        if row >= self.height:
             row = self.height - 1
         self.term.write_raw(f"\x1b[{row};1H")
 
