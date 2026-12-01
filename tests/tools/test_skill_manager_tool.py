@@ -29,6 +29,7 @@ from tools.skill_manager_tool import (
 from agent.skill_utils import (
     extract_skill_description,
     parse_frontmatter,
+    SKILL_PROMPT_DESC_LIMIT,
 )
 
 
@@ -63,10 +64,14 @@ description: Updated description.
 Step 1: Do the new thing.
 """
 
-LONG_DESC_CONTENT = """\
+# Deliberately longer than SKILL_PROMPT_DESC_LIMIT (padded from the constant):
+# it must exceed the prompt-index limit so the edit path's over-limit
+# system_prompt_preview warning is exercised regardless of the limit's value.
+_LONG_DESC_SEED = "Use when deploying multi-region Kubernetes clusters with custom CNI plugins"
+LONG_DESC_CONTENT = f"""\
 ---
 name: long-desc
-description: Use when deploying multi-region Kubernetes clusters with custom CNI plugins and service mesh.
+description: {_LONG_DESC_SEED} and service mesh tuning ({"x" * (SKILL_PROMPT_DESC_LIMIT - len(_LONG_DESC_SEED))})
 ---
 
 # Long Desc Skill
