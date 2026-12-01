@@ -3,8 +3,9 @@
 
 Architecture (one event loop, single-threaded):
   - pyterm.Terminal   terminal lifecycle + output rendering (position model)
-  - pyterm.Window     output band: append-only scrollback-style message stream
-  - pyterm.Editor     input line at the bottom of the screen
+  - pyterm.Window      output band: append-only scrollback-style message stream
+  - pyterm.EditWindow  multi-line composer band above the status bar
+                      (RETURN: newline · ALT-RETURN: send)
   - pyterm.KeyScanner raw stdin bytes -> symbolic keys (Funky-derived parser)
   - io_object         the event loop: get_events() multiplexes stdin AND the
                       AI socket in one select() call
@@ -27,10 +28,13 @@ sys.path.insert(0, "/home/agents/workspace/pyterm/repo")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from io_object import IoObject, get_events            # noqa: E402
-from pyterm import Terminal, KeyScanner, Editor       # noqa: E402
+from pyterm import Terminal, KeyScanner, EditWindow   # noqa: E402
 from pyterm import CYAN_LIGHT, BLUE_LIGHT, WHITE, GREY  # noqa: E402
 from pyterm.keys import Key                           # noqa: E402
 import prompt_bridge as pb                            # noqa: E402
+
+# Maximum rows the composer band may grow to (it is anchored at its bottom).
+EDIT_MAX_ROWS = 6
 
 
 class Superhermes:
@@ -46,10 +50,13 @@ class Superhermes:
         self.term = Terminal()
         self.height = self.term.height
 
-        # Layout bands: output stream / input line / status bar.
+        # Layout bands: output stream / composer band / status bar.
         self.output_win = self.term.window(1, self.height - 2)
-        self.editor = Editor(self.term, top_row=self.height - 1,
-                             submit_callback=self.on_submit)
+        # Composer: multi-line band anchored just above the status bar.
+        # Grows up to EDIT_MAX_ROWS rows; the editor's RETURN inserts a
+        # newline natively — ALT-RETURN submits (intercepted in run()).
+        self.editor = EditWindow(
+            self.term, bottom=self.height - 1, max_height=EDIT_MAX_ROWS)
         self.scanner = KeyScanner()
 
         self.exiting = False
@@ -102,7 +109,13 @@ class Superhermes:
         self.term.reset_colours()
 
     def print_user_message(self, text):
-        self._print_output("[You] " + text, CYAN_LIGHT)
+        # Multi-line composer text: indent continuation lines so the message
+        # block stays visually associated with its [You] marker.
+        first, _, rest = text.partition("\n")
+        display = "[You] " + first
+        if rest:
+            display += "\n" + "\n".join("      " + ln for ln in rest.split("\n"))
+        self._print_output(display, CYAN_LIGHT)
 
     def print_agent_message(self, text):
         """Print a complete agent message (non-streamed response)."""
@@ -395,6 +408,20 @@ class Superhermes:
 
     # ── Input handling ───────────────────────────────────────────────────
 
+    def _try_submit(self):
+        """ALT-RETURN: send the composed text (or run a command).
+
+        Returns True if the composer was consumed (so a re-render is needed).
+        An empty/whitespace-only composer is left untouched.
+        """
+        text = self.editor.get_text().strip()
+        if not text:
+            return False
+        self.on_submit(text)
+        # A sent message leaves the composer — clear the band.
+        self.editor.set_text("")
+        return True
+
     def on_submit(self, text):
         if text == "/quit":
             self.exiting = True
@@ -444,10 +471,23 @@ class Superhermes:
                             if key == Key.CTRL_C:
                                 self.exiting = True
                                 break
-                            # NB: handle_key must ALWAYS be called — never guard
-                            # it behind `changed or ...` (short-circuit bug).
-                            c, _s = self.editor.handle_key(key)
-                            changed = changed or c
+                            if isinstance(key, tuple):
+                                # (Key.NEW_WINDOW_SIZE, width, height) report.
+                                if key[0] == Key.NEW_WINDOW_SIZE:
+                                    self.term.resize()
+                                    self.height = self.term.height
+                                    self.editor.resize()
+                                    changed = True
+                                continue
+                            # NB: handle_key must ALWAYS be called per key —
+                            # never guard it behind `changed or ...` (the
+                            # short-circuit drops every subsequent key).
+                            if key == Key.ALT_RETURN:
+                                if self._try_submit():
+                                    changed = True  # composer text was cleared
+                            else:
+                                c = self.editor.handle_key(key)
+                                changed = changed or c
 
                     elif event_type == "AI_DONE":
                         # Response complete: detach the socket from io_object
@@ -466,6 +506,9 @@ class Superhermes:
                             except OSError:
                                 pass
                             self.ai_sock = None
+                        # The stream ended at its own last glyph; move the
+                        # hardware cursor back to the composer now.
+                        self.editor.render()
 
                 if changed:
                     self.editor.render()
@@ -481,10 +524,13 @@ class Superhermes:
             self.term.exit()
 
     def _leave_cursor_after_content(self):
-        """atexit (runs last): clear editor/status rows; place cursor after content."""
+        """atexit (runs last): clear composer/status rows; place cursor after content."""
         if not getattr(self, "output_win", None):
             return
-        for row in (self.height - 1, self.height):
+        # The composer band may occupy several rows; clear exactly the ones it
+        # currently uses (never more — those would belong to the output stream).
+        editor_rows = {row for row, _t in self.editor.layout()}
+        for row in sorted(editor_rows | {self.height}):
             self.term.write_raw(f"\x1b[{row};1H\x1b[2K")
         row = self.output_win.row
         if row >= self.height:
