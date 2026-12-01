@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from io_object import IoObject, get_events            # noqa: E402
 from pyterm import Terminal, KeyScanner, EditWindow   # noqa: E402
+from pyterm import display_width                      # noqa: E402
 from pyterm import CYAN_LIGHT, BLUE_LIGHT, WHITE, GREY  # noqa: E402
 from pyterm.keys import Key                           # noqa: E402
 import prompt_bridge as pb                            # noqa: E402
@@ -53,10 +54,12 @@ class Superhermes:
         # Layout bands: output stream / composer band / status bar.
         self.output_win = self.term.window(1, self.height - 2)
         # Composer: multi-line band anchored just above the status bar.
-        # Grows up to EDIT_MAX_ROWS rows; the editor's RETURN inserts a
-        # newline natively — ALT-RETURN submits (intercepted in run()).
+        # Grows up to EDIT_MAX_ROWS rows; a floating "Input" header rule sits
+        # directly above it (see print_header_line). The editor's RETURN inserts
+        # a newline natively — ALT-RETURN submits (intercepted in run()).
         self.editor = EditWindow(
             self.term, bottom=self.height - 1, max_height=EDIT_MAX_ROWS)
+        self._header_row = None          # last row the header rule was drawn on
         self.scanner = KeyScanner()
 
         self.exiting = False
@@ -107,6 +110,101 @@ class Superhermes:
         self.term.set_draw_colour(GREY)
         self.term.put(text.ljust(self.term.width), 1, self.height)
         self.term.reset_colours()
+
+    # Composer-box header rule: white on dark blue, ─ fill (hermes INPUT kind).
+    _HDR_SYMBOL = "\u2500"
+    _HDR_FG = (255, 255, 255)
+    _HDR_BG = (24, 43, 66)   # 182B42
+
+    def print_header_line(self, title="Input"):
+        """Draw the input-box header rule floating just above the composer band.
+
+        Mirrors hermes' box-header style: {symbol*5} {title} {symbol fill}, with
+        the background continuing to end of line. It tracks the editor's current
+        top row, so it rises and falls as the composer grows and shrinks. When it
+        moves, its previous row is cleared so no stale rule is left behind.
+        """
+        layout = self.editor.layout()
+        if not layout:
+            return
+        band_top = min(row for row, _t in layout)
+        row = max(1, band_top - 1)   # float directly above the band
+        band_rows = {r for r, _t in layout}
+
+        # Erase a previously drawn header that is no longer here. Skip any row
+        # the band now occupies: editor.render() has just placed text there and
+        # it must not be wiped — when the band grows its top line moves INTO
+        # the header's old row, so clearing blindly would erase user input.
+        old_row = getattr(self, "_header_row", None)
+        if old_row is not None and old_row != row and old_row not in band_rows:
+            self.term.write_raw(f"\x1b[{old_row};1H\x1b[2K")
+
+        width = self.term.width
+        prefix = self._HDR_SYMBOL * 5
+        label_part = f" {title} "
+        fill_count = max(width - display_width(prefix) - display_width(label_part), 0)
+        line = prefix + label_part + self._HDR_SYMBOL * fill_count
+
+        fg = self._HDR_FG
+        bg = self._HDR_BG
+        seq = (f"\x1b[{row};1H"
+               f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]}m"
+               f"\x1b[48;2;{bg[0]};{bg[1]};{bg[2]}m")
+        # Background to EOL, then full reset so following output is unaffected.
+        self.term.write_raw(f"{seq}{line}\x1b[0K\x1b[0m")
+        self._header_row = row
+
+    def _render_composer(self):
+        """Redraw the floating header rule and the composer band together.
+
+        The editor renders FIRST so it can blank rows its (now smaller) band no
+        longer uses and refresh its content cache; only then is the header rule
+        drawn — above the band, on the freshly-cleared row — otherwise the
+        editor's stale-row cleanup would erase a header it knows nothing about.
+
+        Both writes move the hardware cursor via CUP, so after the header draw
+        the visible cursor would sit at its end; we restore it to the composer's
+        input point last. cursor_position() returns a CELL-based column (full-
+        width glyphs count double) — that is what CUP expects for wide chars.
+        """
+        self._sync_output_region()
+        self.editor.render()
+        self.print_header_line()
+        # The header draw was the last thing to move the real cursor; bring it
+        # back to the input point (the model already agrees with this).
+        crow, ccol = self.editor.cursor_position()
+        self.term.write_raw(f"\x1b[{crow};{ccol}H")
+
+    def _composer_box_top(self):
+        """Top row of the composer box (its floating header), or None if empty."""
+        layout = self.editor.layout()
+        if not layout:
+            return None
+        return max(1, min(row for row, _t in layout) - 1)
+
+    def _sync_output_region(self):
+        """Keep the output window's scroll region above the composer box.
+
+        The floating header and band overlay rows that would otherwise belong
+        to the output stream; if the stream scrolled through them it would both
+        displace the header and smear its rule characters into streamed text.
+        Shrinking the region to end just above the box's top row keeps them in
+        separate, non-overlapping bands that grow/shrink together.
+
+        Applied directly to the terminal (not just output_win.bottom) so there
+        is never a stale wide region lingering between this call and the next
+        window activate() — that gap is what let a stream scroll full-height.
+        """
+        top = self._composer_box_top()
+        bottom = (top - 1) if top is not None else (self.height - 2)
+        bottom = max(self.output_win.top, bottom)
+        self.output_win.bottom = bottom
+        # Apply immediately and idempotently (activate() does this too, but only
+        # on the next write — we must not leave a wide region in the meantime).
+        # set_scroll_region saves/restores the cursor itself.
+        if (self.term.scroll_top != self.output_win.top or
+                self.term.scroll_bottom != bottom):
+            self.term.set_scroll_region(self.output_win.top, bottom)
 
     def print_user_message(self, text):
         # Multi-line composer text: indent continuation lines so the message
@@ -448,7 +546,7 @@ class Superhermes:
         self.draw_header()
         self.term.enter()          # raw keyboard input mode
         self.draw_status("ready")
-        self.editor.render()
+        self._render_composer()
         self.editor.focus()
 
         io_obj = IoObject()
@@ -508,10 +606,10 @@ class Superhermes:
                             self.ai_sock = None
                         # The stream ended at its own last glyph; move the
                         # hardware cursor back to the composer now.
-                        self.editor.render()
+                        self._render_composer()
 
                 if changed:
-                    self.editor.render()
+                    self._render_composer()
         except KeyboardInterrupt:
             pass
         finally:
@@ -528,9 +626,13 @@ class Superhermes:
         if not getattr(self, "output_win", None):
             return
         # The composer band may occupy several rows; clear exactly the ones it
-        # currently uses (never more — those would belong to the output stream).
+        # currently uses, plus the floating header just above it (never more —
+        # those would belong to the output stream).
         editor_rows = {row for row, _t in self.editor.layout()}
-        for row in sorted(editor_rows | {self.height}):
+        rows_to_clear = set(editor_rows) | {self.height}
+        if editor_rows:
+            rows_to_clear.add(max(1, min(editor_rows) - 1))   # header rule
+        for row in sorted(rows_to_clear):
             self.term.write_raw(f"\x1b[{row};1H\x1b[2K")
         row = self.output_win.row
         if row >= self.height:
