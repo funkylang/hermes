@@ -592,14 +592,6 @@ class PromptManifest:
                     rows.append([str(n), comp.kind + ":", self._cell(comp.description),
                                  f"{self._component_bytes(comp):,}"])
 
-                # Conversation messages: raw slices of the captured request body.
-                for i, node in enumerate(msg_nodes):
-                    role, parsed = self._message_role_and_parsed(node.raw_text)
-                    n += 1
-                    line_map[n] = (rec.seq, "wmsg", i)
-                    rows.append([str(n), role + ":", self._wire_msg_label(parsed),
-                                 f"{self._message_bytes(node):,}"])
-
                 # Server parameters + tool schemas from the CAPTURED wire body
                 # (in-memory copy of the SDK's own serialized request — same
                 # object dumped to prompt.json), in wire key order.
@@ -613,6 +605,14 @@ class PromptManifest:
                     line_map[n] = (rec.seq, "wtool", i)
                     rows.append([str(n), "hardcoded:", self._tool_name(t),
                                  f"{PromptManifest._wire_bytes(t):,}"])
+
+                # Conversation messages: raw slices of the captured request body.
+                for i, node in enumerate(msg_nodes):
+                    role, parsed = self._message_role_and_parsed(node.raw_text)
+                    n += 1
+                    line_map[n] = (rec.seq, "wmsg", i)
+                    rows.append([str(n), role + ":", self._wire_msg_label(parsed),
+                                 f"{self._message_bytes(node):,}"])
 
                 # LIVE TAIL: the last conversation-history entry — the one
                 # piece this turn added that no API call sent yet (the

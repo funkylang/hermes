@@ -1379,7 +1379,7 @@ def build_api_messages(
     if effective_system:
         api_messages_new.append({"role": "system", "content": effective_system})
 
-    # Inject previous session context (if any) right after system prompt,
+    # Inject previous session context after system prompt (with tools),
     # BEFORE the current conversation starts
     prev_ctx = getattr(agent, '_previous_session_context', None) or []
     if prev_ctx:
