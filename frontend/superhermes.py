@@ -58,7 +58,8 @@ class Superhermes:
         # directly above it (see print_header_line). The editor's RETURN inserts
         # a newline natively — ALT-RETURN submits (intercepted in run()).
         self.editor = EditWindow(
-            self.term, bottom=self.height - 1, max_height=EDIT_MAX_ROWS)
+            self.term, anchor_row=self.height - 1, max_height=EDIT_MAX_ROWS,
+            grow="up")
         self._header_row = None          # last row the header rule was drawn on
         self.scanner = KeyScanner()
 
