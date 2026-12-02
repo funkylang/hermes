@@ -5,7 +5,7 @@ and verifies:
 
 1. ``new_session`` was invoked (the command actually ran)
 2. ``_prompt_text_input_modal`` was NOT invoked (modal bypassed)
-3. The skip token did not leak into the session title
+3. Trailing text after /new is never turned into a session title
 
 This is the regression test for issue #30768 — the inline-skip escape hatch
 must work without ever touching the modal, on every platform.
@@ -28,6 +28,7 @@ def _make_cli_stub():
         new_session_calls.append({"title": title, "silent": silent})
 
     self_ = SimpleNamespace(
+        agent=None,
         _app=None,
         _prompt_text_input_modal=lambda **_kw: (_ for _ in ()).throw(
             AssertionError("modal must not be invoked when inline-skip token present")
@@ -65,12 +66,12 @@ def test_reset_now_invokes_new_session_without_modal():
         self_.process_command("/reset now")
 
     assert calls, "new_session was never invoked"
-    # The /new branch passes title=None when there's no non-skip remainder.
+    # The /new branch never sets a title from its arguments.
     assert calls[0]["title"] is None
 
 
-def test_new_yes_with_title_preserves_title():
-    """``/new --yes My Session`` runs ``new_session(title='My Session')``."""
+def test_new_yes_with_trailing_text_sets_no_title():
+    """``/new --yes My Session`` ignores the trailing text (no title setting)."""
     self_, calls = _make_cli_stub()
 
     with patch(
@@ -80,7 +81,7 @@ def test_new_yes_with_title_preserves_title():
         self_.process_command("/new --yes My Session")
 
     assert calls, "new_session was never invoked"
-    assert calls[0]["title"] == "My Session"
+    assert calls[0]["title"] is None
 
 
 def test_new_without_skip_token_still_consults_modal():
@@ -102,6 +103,7 @@ def test_new_without_skip_token_still_consults_modal():
         return "3"
 
     self_ = SimpleNamespace(
+        agent=None,
         _app=None,
         _prompt_text_input_modal=_record_modal,
         new_session=lambda **kw: _capture_new_session(self_, **kw),

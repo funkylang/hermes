@@ -25,7 +25,7 @@ These tests pin that precedence at every layer that makes the decision:
     mouse-residue suppression and the fast paths, before argparse and
     ``hermes_cli.config`` are importable.
   * the argument parser   — both ``--cli`` and ``--tui`` parse at the top
-    level and under the ``chat`` subcommand and are relaunch-inherited.
+    level and under the ``chat`` subcommand.
 """
 
 from __future__ import annotations
@@ -151,7 +151,7 @@ class TestWantsTuiEarly:
 
 
 # ---------------------------------------------------------------------------
-# argument parser — flags exist at both levels and are relaunch-inherited
+# argument parser — flags exist at both levels
 # ---------------------------------------------------------------------------
 class TestParserFlags:
     def _parser(self):
@@ -173,20 +173,6 @@ class TestParserFlags:
         parser = self._parser()
         assert parser.parse_args(["--native"]).tui_native is True
         assert parser.parse_args(["chat", "--tui-native"]).tui_native is True
-
-    def test_cli_and_tui_are_relaunch_inherited(self):
-        from hermes_cli.relaunch import _INHERITED_FLAGS_TABLE
-
-        inherited = {flag for flag, _takes_value in _INHERITED_FLAGS_TABLE}
-        assert "--cli" in inherited
-        assert "--tui" in inherited
-
-    def test_native_flag_is_relaunch_inherited(self):
-        from hermes_cli.relaunch import _INHERITED_FLAGS_TABLE
-
-        inherited = {flag for flag, _takes_value in _INHERITED_FLAGS_TABLE}
-        assert "--native" in inherited
-        assert "--tui-native" in inherited
 
 
 # ---------------------------------------------------------------------------

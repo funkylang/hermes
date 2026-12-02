@@ -701,6 +701,13 @@ class CLIAgentSetupMixin:
             # frontend access instead of callback indirection (Phase 1; both sides are
             # initialized in their respective constructors, agent_init + cli_init_mixin).
             self.agent.cli = self
+            # --replay HEAD+TAIL seeds the one-shot previous-session replay counts consumed by
+            # turn_context.build_api_messages on this launch's first API call (same mechanism /reset
+            # uses in-process). When None, the built-in 0+16 default applies.
+            from hermes_cli.main import REPLAY_CONTEXT_COUNTS as _replay_counts
+            if _replay_counts is not None:
+                self.agent._reset_context_head_count = _replay_counts[0]
+                self.agent._reset_context_tail_count = _replay_counts[1]
             # Register as the process display context (agent side of the single active pair).
             from agent import conversation_loop as _cl  # lazy: import graph
             _cl.ACTIVE_AGENT = self.agent

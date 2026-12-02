@@ -734,6 +734,34 @@ logger = logging.getLogger(__name__)
 # CLI options that persist for the entire process lifetime (set once from argparse, never change)
 FRESH_MODE_ENABLED = False  # --fresh flag: skip previous session context injection
 DEBUG_MODE_ENABLED = False  # --debug flag: show DEBUG diagnostic boxes; set once, never consumed
+# --replay HEAD+TAIL: explicit (head, tail) counts for startup previous-session replay.
+# None => the built-in 0+16 default applies (see turn_context build_api_messages). Set once from
+# argparse in cmd_chat, consumed on first use by the agent's context injection.
+REPLAY_CONTEXT_COUNTS = None
+
+
+def parse_replay_counts(raw: str) -> tuple[int, int]:
+    """Parse a ``--replay`` value into ``(head_count, tail_count)``.
+
+    Accepts a bare tail ('5' => (0, 5)), '+tail' ('+3' => (0, 3)), or 'head+tail'
+    ('2+5' => (2, 5)). Raises ValueError on anything else so an explicit request never
+    silently falls back to the default.
+    """
+    import re
+    raw = (raw or "").strip()
+    # '5' -> (0,5) · '+3' -> (0,3) · '2+5' -> (2,5); anything else must not match.
+    m = re.fullmatch(r"(?:(\d+)\+|\+)?(\d+)", raw)
+    if not m:
+        raise ValueError(
+            "invalid --replay value: use a bare tail ('5'), '+tail' ('+3') or "
+            "'head+tail' ('2+5')")
+    head = int(m.group(1)) if m.group(1) is not None else 0
+    tail = int(m.group(2))
+    # Same sanity ceiling as the in-process /reset parser (10k messages).
+    if head > 10_000 or tail > 10_000:
+        raise ValueError("--replay counts above 10000 are not allowed")
+    return head, tail
+
 
 
 from hermes_cli.main_agent_cmds import (
@@ -1625,6 +1653,14 @@ def cmd_chat(args):
     global DEBUG_MODE_ENABLED
     if getattr(args, "debug", False):
         DEBUG_MODE_ENABLED = True
+    # --replay HEAD+TAIL: explicit previous-session replay counts for this launch's first session.
+    global REPLAY_CONTEXT_COUNTS
+    if getattr(args, "replay", None) is not None:
+        try:
+            REPLAY_CONTEXT_COUNTS = parse_replay_counts(args.replay)
+        except ValueError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(2)
     # --source: tag session source for filtering (e.g. 'tool' for integrations)
     if getattr(args, "source", None):
         os.environ["HERMES_SESSION_SOURCE"] = args.source

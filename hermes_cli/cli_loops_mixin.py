@@ -18,44 +18,44 @@ def _fresh_start() -> str:
     return f"  {t('cli.session.fresh_start')}\n"
 
 
-def _parse_reset_context_counts(raw: str) -> tuple[int, int, str]:
+def _parse_reset_context_counts(raw: str) -> tuple[int, int]:
     """Parse optional head/tail count syntax from /new or /reset args.
 
     Syntax: ``+<tail>``, ``<head>+<tail>``, ``<N>`` (bare = tail), or no counts
-    (default 0+16). Returns (head_count, tail_count, remaining_text).
+    (default 0+16). Returns (head_count, tail_count); anything beyond the counts
+    is ignored.
 
     Maximum reasonable count is 10,000 messages (prevents accidental huge numbers
-    from crashing session startup); counts above this are treated as title text.
+    from crashing session startup); counts above this fall back to defaults.
 
     Examples:
-        "/reset" → (0, 16, "")
-        "/reset +3" → (0, 3, "")
-        "/reset 2+5" → (2, 5, "")
-        "/reset 0+0" → (0, 0, "")
-        "/reset 5" → (0, 5, "")  # bare number = tail (design doc Q1)
-        "/reset my-topic" → (0, 16, "my-topic")  # no counts, keeps title
+        "/reset" → (0, 16)
+        "/reset +3" → (0, 3)
+        "/reset 2+5" → (2, 5)
+        "/reset 0+0" → (0, 0)
+        "/reset 5" → (0, 5)  # bare number = tail (design doc Q1)
     """
     MAX_COUNT = 10_000  # safety limit for context injection
     
     text = raw.strip()
     if not text:
-        return 0, 16, ""  # default
+        return 0, 16  # default
 
     import re
 
     # Pattern for explicit count syntax: [head]+tail[ remainder]
     match = re.match(r'^(\d+)?\+(\d+)(?:\s+(.*))?$', text)
     if match:
-        head_str, tail_str, remaining = match.groups()
+        head_str, tail_str = match.group(1), match.group(2)
         try:
             head_count = int(head_str) if head_str else 0
             tail_count = int(tail_str)
             # Reject unreasonably large counts
             if head_count > MAX_COUNT or tail_count > MAX_COUNT:
-                return 0, 16, text  # treat as title instead
-            return head_count, tail_count, (remaining or "").strip()
+                return 0, 16  # fall back to defaults
+            return head_count, tail_count
         except ValueError:
-            return 0, 16, text  # shouldn't happen with regex, but safe fallback
+            return 0, 16  # shouldn't happen with regex, but safe fallback
     
     # Bare number (no +) — treat as tail only (design doc Q1).
     if re.match(r'^\d+$', text):
@@ -63,13 +63,13 @@ def _parse_reset_context_counts(raw: str) -> tuple[int, int, str]:
             count = int(text)
             # Reject unreasonably large counts
             if count > MAX_COUNT:
-                return 0, 16, text  # treat as title instead
-            return 0, count, ""
+                return 0, 16  # fall back to defaults
+            return 0, count
         except ValueError:
-            pass  # fallback to treating as title
+            pass  # fallback to defaults
 
-    # No count syntax found — use defaults and keep entire text as title.
-    return 0, 16, text
+    # No count syntax found — use defaults.
+    return 0, 16
 
 def _preview(payload: str) -> str:
     return f"{payload[:80]}{'...' if len(payload) > 80 else ''}"
@@ -243,19 +243,19 @@ class CLILoopsMixin:
 
     def _cmd_new(self, cmd_original: str):
         # Strip inline-skip tokens (now/--yes/-y) before deriving args so
-        # "/new now My Session" yields title="My Session". See _split_destructive_skip.
+        # "/new now 2+5" yields counts (2, 5). See _split_destructive_skip.
         _new_args, _ = self._split_destructive_skip(cmd_original)
-        
-        # Parse optional head/tail context counts if present (+N or N+M syntax).
-        head_count, tail_count, remaining_text = _parse_reset_context_counts(_new_args)
-        title = remaining_text.strip() or None
-        
+
+        # Parse optional head/tail context counts if present (+N or N+M syntax);
+        # any further text is ignored (/new does not set a session title).
+        head_count, tail_count = _parse_reset_context_counts(_new_args)
+
         # Store the requested counts on the agent so turn_context can use them
         # when injecting previous session context.
         if self.agent:
             self.agent._reset_context_head_count = head_count
             self.agent._reset_context_tail_count = tail_count
-        
+
         if self._confirm_destructive_slash(
             "new",
             "This starts a fresh session.\n"
@@ -263,7 +263,33 @@ class CLILoopsMixin:
             cmd_original=cmd_original,
         ) is None:
             return True  # confirmation cancelled — command handled, keep REPL alive
-        self.new_session(title=title)
+        self.new_session()
+
+    def _cmd_restart(self, cmd_original: str) -> bool:
+        """Handle /restart [N+M] — exit and re-exec hermes with this session's context replayed.
+
+        The process replacement lets a deploy land without a manual restart: the current session
+        is persisted by the shutdown path before exec, and the relaunched process replays it via
+        --replay (explicit counts always, so the original launch's flag never leaks through).
+        Returns False when armed — that exits the REPL; run() execs on the main thread after
+        prompt_toolkit restores terminal modes.
+        """
+        # Strip inline-skip tokens (now/--yes/-y) before deriving args so
+        # "/restart now 2+5" yields counts (2, 5). See _split_destructive_skip.
+        _restart_args, _ = self._split_destructive_skip(cmd_original)
+        head_count, tail_count = _parse_reset_context_counts(_restart_args)
+
+        if self._confirm_destructive_slash(
+            "restart",
+            "This restarts Hermes (picks up new code/config).\n"
+            f"The current session is kept and its context replays at {head_count}+{tail_count}.",
+            cmd_original=cmd_original,
+        ) is None:
+            return True  # confirmation cancelled — command handled, keep REPL alive
+
+        print(f"  Restarting Hermes — replaying context at {head_count}+{tail_count}...")
+        self._pending_relaunch = ["--replay", f"{head_count}+{tail_count}"]
+        return False
 
     def _record_model_friction(self, signal: str, turns: int = 1) -> None:
         # The TUI slash worker's shadow CLI has no metrics surface: tui_gateway counts what it executes.

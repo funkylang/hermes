@@ -81,10 +81,9 @@ def command_argv(argv: list[str]) -> list[str]:
 
 
 def _inherited_flag(parser, *args, **kwargs):
-    """``parser.add_argument`` + tag the Action ``inherit_on_relaunch`` for ``hermes_cli.relaunch``."""
-    action = parser.add_argument(*args, **kwargs)
-    action.inherit_on_relaunch = True
-    return action
+    """``parser.add_argument`` for a flag shared across hermes entry points (kept as an alias;
+    relaunch no longer introspects flags — it execs ``hermes <args>`` straight from PATH)."""
+    return parser.add_argument(*args, **kwargs)
 
 
 _EPILOGUE = """
@@ -204,8 +203,17 @@ def _add_top_level_flags(parser: argparse.ArgumentParser) -> None:
               help="With --tui: use native terminal scrollback and disable mouse tracking")
     inherited(parser, "--cli", action="store_true", default=False,
               help="Force the classic prompt_toolkit REPL (overrides display.interface=tui)")
-    inherited(parser, "--fresh", action="store_true", default=False,
-              help="Start fresh: skip automatic injection of previous session context messages")
+    # Launch-scoped (never carried by relaunch, which execs a bare `hermes <args>`): --fresh
+    # means "this launch starts at 0+0". A follow-up start (/restart) supplies its own replay
+    # counts and must not be silently freshened by the original launch's flag.
+    parser.add_argument("--fresh", action="store_true", default=False,
+                        help="Start fresh: skip automatic injection of previous session context messages")
+    # Launch-scoped: /restart passes a fresh --replay itself; an original-launch value must not
+    # leak into the relaunch.
+    parser.add_argument("--replay", metavar="HEAD+TAIL", default=None, help=(
+        "Start with previous-session context replayed at explicit counts instead of the "
+        "default (0+16). Format: a bare tail ('5'), '+tail' ('+3'), or 'head+tail' ('2+5'). "
+        "Omit for the 0+16 default; use --fresh for none (0+0)."))
     inherited(parser, "--debug", action="store_true", default=False,
               help="Show DEBUG diagnostic output boxes during this session (survives /reset)")
     inherited(parser, "--dev", dest="tui_dev", action="store_true", default=False,
