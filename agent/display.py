@@ -973,7 +973,7 @@ class KawaiiSpinner:
 # ── Cute tool message (completion line that replaces the spinner) ─────────
 
 # Show enough of the error to be useful for debugging, but keep it concise.
-_ERROR_SUFFIX_MAX_LEN = 150
+_ERROR_SUFFIX_MAX_LEN = 512
 # A degraded backend (Docker down, SSH host unreachable) needs the whole reason plus the fix hint.
 _DEGRADED_SUFFIX_MAX_LEN = 200
 
