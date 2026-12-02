@@ -28,7 +28,7 @@ IDEMPOTENT_TOOL_NAMES = frozenset({
 MUTATING_TOOL_NAMES = frozenset({
     "terminal", "execute_code", "write_file", "patch", "todo_list", "memory", "skill_manage",
     "browser_click", "browser_type", "browser_press", "browser_scroll", "browser_navigate",
-    "send_message", "cronjob_manage", "delegate_task", "process_manage",
+    "send_message", "cronjob_manage", "process_manage",
 })
 
 # Pollers: legitimately re-invoked with identical args; the identical-call NOTICE never fires.
@@ -61,7 +61,7 @@ FAILURE_TOLERANT_TOOL_NAMES = frozenset({
 # this turn: the next retry is a new experiment (edit -> re-run), not a replay.
 PROGRESS_RESET_TOOL_NAMES = frozenset({
     "write_file", "patch", "terminal", "execute_code", "browser_click", "browser_type", "browser_press",
-    "browser_navigate", "process_manage", "process", "delegate_task", "send_message", "cronjob",
+    "browser_navigate", "process_manage", "process", "send_message", "cronjob",
     "cronjob_manage", "todo", "todo_list", "memory", "skill_manage",
 })
 
@@ -78,7 +78,6 @@ _THRESHOLD_SOURCES: dict[str, tuple[str, str]] = {
 
 # Per-turn caps on runaway-prone tools (counters reset in reset_for_turn).
 _DEFAULT_MAX_WEB_SEARCHES_PER_TURN = 50
-_DEFAULT_MAX_SUBAGENTS_PER_TURN = 50
 
 # Interactive surfaces plus bounded supervised task loops (subagent stopped by its parent;
 # api_server has a live client) doing real edit -> re-run work keep the warn-only default.
@@ -99,11 +98,10 @@ def _is_non_interactive_platform(platform: str | None) -> bool:
 
 @dataclass(frozen=True)
 class LoopCapConfig:
-    """Per-turn hard ceilings on web_search calls / subagent spawns; count total calls (not
-    repeats), fire regardless of ``hard_stop_enabled``; ``0`` disables a cap."""
+    """Per-turn hard ceiling on web_search calls; count total calls (not repeats), fire
+    regardless of ``hard_stop_enabled``; ``0`` disables a cap."""
 
     max_web_searches: int = _DEFAULT_MAX_WEB_SEARCHES_PER_TURN
-    max_subagents: int = _DEFAULT_MAX_SUBAGENTS_PER_TURN
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any] | None) -> "LoopCapConfig":
@@ -277,10 +275,6 @@ _DECISION_MESSAGES: dict[str, str] = {
         "Blocked web_search: this turn has already made {cap} web searches, the per-turn limit. "
         "This looks like a runaway search loop. Work with the results you already have and give the user your answer."
     ),
-    "loop_subagent_cap": (
-        "Blocked delegate_task: this turn has already spawned {count} subagents (limit {cap}). "
-        "This looks like a runaway delegation loop. Finish the work with the results you have and answer the user."
-    ),
 }
 
 _IDENTICAL_CALL_NOTICE = (
@@ -300,7 +294,6 @@ _IDENTICAL_CYCLE_NOTICE = (
 # tool -> (LoopCapConfig field, controller counter attribute, decision code)
 _LOOP_CAPS: dict[str, tuple[str, str, str]] = {
     "web_search": ("max_web_searches", "_turn_web_search_count", "loop_web_search_cap"),
-    "delegate_task": ("max_subagents", "_turn_subagent_count", "loop_subagent_cap"),
 }
 
 
@@ -336,7 +329,6 @@ class ToolCallGuardrailController:
         # tool_call_id -> spillover path, so a stub referencing a persisted-output preview can't dangle.
         self._persisted_result_paths: dict[str, str] = {}
         self._turn_web_search_count = 0
-        self._turn_subagent_count = 0
 
     @property
     def halt_decision(self) -> ToolGuardrailDecision | None:
@@ -360,7 +352,7 @@ class ToolCallGuardrailController:
         allow = ToolGuardrailDecision(tool_name=tool_name, signature=signature)
 
         # Loop caps apply regardless of hard_stop_enabled (which only governs the detector).
-        cap_block = self._check_loop_cap(tool_name, args, signature)
+        cap_block = self._check_loop_cap(tool_name, signature)
         if cap_block is not None or not self.config.hard_stop_enabled:
             return cap_block or allow
         # A mutation since this call last failed makes the retry a new experiment.
@@ -545,19 +537,18 @@ class ToolCallGuardrailController:
         return stub
 
     def _check_loop_cap(
-        self, tool_name: str, args: Mapping[str, Any], signature: ToolCallSignature,
+        self, tool_name: str, signature: ToolCallSignature,
     ) -> ToolGuardrailDecision | None:
         """Block once a per-turn cap is reached (BEFORE the call, so the (cap+1)-th is refused), else advance
-        the counter and return None. delegate_task control actions spawn nothing and keep working after the cap."""
+        the counter and return None."""
         spec = _LOOP_CAPS.get(tool_name)
         if spec is None:
             return None
         cap_field, count_attr, code = spec
         cap, count = getattr(self.config.loop_caps, cap_field), getattr(self, count_attr)
-        increment = 1 if tool_name == "web_search" else (_subagent_spawn_count(args) if cap else 0)
-        if increment and cap and count >= cap:
+        if cap and count >= cap:
             return self._decide("block", code, tool_name, count, signature, cap=cap)
-        setattr(self, count_attr, count + increment)
+        setattr(self, count_attr, count + 1)
         return None
 
 
@@ -644,14 +635,6 @@ def _int_at_least(value: Any, default: int, minimum: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= minimum else default
-
-
-def _subagent_spawn_count(args: Mapping[str, Any]) -> int:
-    """Subagents one delegate_task call spawns: ``len(tasks)`` for a non-empty batch, else 1; control actions 0."""
-    if str(args.get("action") or "").strip().lower() in ("list", "steer", "stop"):
-        return 0
-    tasks = args.get("tasks")
-    return len(tasks) if isinstance(tasks, list) and tasks else 1
 
 
 def _sha256(value: str) -> str:

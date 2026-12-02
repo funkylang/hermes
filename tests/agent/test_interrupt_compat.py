@@ -105,21 +105,3 @@ def test_inherited_hard_interrupt_bypasses_legacy_subclass_override() -> None:
     assert agent._hard_interrupt_requested.is_set()
     assert agent._interrupt_requested is True
     assert agent._interrupt_message == "stop now"
-
-
-def test_tui_subagent_interrupt_is_an_explicit_hard_stop() -> None:
-    import tools.delegate_tool as delegate_tool
-
-    agent = _ModernAgent()
-    subagent_id = "sa-hard-stop-test"
-    with delegate_tool._active_subagents_lock:
-        delegate_tool._active_subagents[subagent_id] = {"agent": agent}
-    try:
-        assert delegate_tool.interrupt_subagent(subagent_id) is True
-    finally:
-        with delegate_tool._active_subagents_lock:
-            delegate_tool._active_subagents.pop(subagent_id, None)
-
-    assert len(agent.calls) == 1
-    assert agent.calls[0][0] == "hard"
-    assert subagent_id in agent.calls[0][1]

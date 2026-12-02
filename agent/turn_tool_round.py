@@ -92,9 +92,7 @@ def run_tool_round(
         assistant_message.tool_calls, provider_data=getattr(assistant_message, "provider_data", None))
 
     # Post-call guardrails.
-    assistant_message.tool_calls = agent._deduplicate_tool_calls(
-        agent._cap_delegate_task_calls(assistant_message.tool_calls)
-    )
+    assistant_message.tool_calls = agent._deduplicate_tool_calls(assistant_message.tool_calls)
     # Filtering can turn a mixed batch into an all-provider one; re-check the final batch
     # before it is staged (idempotent for already-normalized ids).
     normalize_provider_tool_call_ids(assistant_message.tool_calls)

@@ -56,7 +56,6 @@ _AUX_TASKS: list[tuple[str, str, str]] = [
     ("approval", "Approval", "smart command approval"),
     ("mcp", "MCP", "MCP tool reasoning"),
     ("title_generation", "Title generation", "session titles"),
-    ("review", "Review", "/review reviewer subagent"),
     ("memory_query_rewrite", "Memory query rewrite", "memory retrieval queries"),
     ("tts_audio_tags", "TTS audio tags", "Gemini TTS tag insertion"),
     ("voice_chat", "Voice chat", "spoken voice-mode replies"),
@@ -65,15 +64,6 @@ _AUX_TASKS: list[tuple[str, str, str]] = [
     ("kanban_decomposer", "Kanban decomposer", "task decomposition"),
     ("profile_describer", "Profile describer", "auto profile descriptions"),
     ("curator", "Curator", "skill-usage review pass")]
-
-# Special non-auxiliary task surfaced in the same picker: subagent delegation. Routing lives
-# under top-level `delegation.*` (NOT `auxiliary.delegation`) because delegate_task spawns full
-# child agents via tools/delegate_tool.py::_resolve_delegation_credentials(), which reads that
-# section directly. "auto" means "inherit the parent agent" and is stored as empty strings —
-# never persist the literal "auto", or it would be resolved as a provider name.
-_DELEGATION_TASK_KEY = "delegation"
-_DELEGATION_TASK_NAME = "Delegation"
-_DELEGATION_TASK_DESC = "subagent model (delegate_task)"
 
 
 def _all_aux_tasks() -> list[tuple[str, str, str]]:
@@ -114,21 +104,8 @@ def _aux_effort_word(task_cfg: dict) -> str:
     return str(raw or "").strip().lower()
 
 
-def _delegation_cfg_as_task(cfg: dict) -> dict:
-    """Project the top-level ``delegation`` section into aux-task shape (provider/model/
-    base_url/api_key); an empty provider means "inherit parent" and renders as "auto"."""
-    d = cfg.get("delegation")
-    if not isinstance(d, dict):
-        d = {}
-    out = {k: str(d.get(k) or "").strip() for k in ("provider", "model", "base_url", "api_key")}
-    out["reasoning_effort"] = d.get("reasoning_effort", "")
-    return out
-
-
 def _aux_task_cfg(cfg: dict, task: str) -> dict:
-    """The stored routing dict for *task* (delegation reads its top-level section)."""
-    if task == _DELEGATION_TASK_KEY:
-        return _delegation_cfg_as_task(cfg)
+    """The stored routing dict for *task*."""
     aux = cfg.get("auxiliary", {}) if isinstance(cfg.get("auxiliary"), dict) else {}
     return aux.get(task, {}) if isinstance(aux.get(task), dict) else {}
 
@@ -146,24 +123,17 @@ def _aux_task_cfg_for_display(cfg: dict, task: str) -> dict:
 
 
 def _aux_task_display_name(task: str) -> str:
-    """Display name for a task key, covering the special delegation entry."""
-    if task == _DELEGATION_TASK_KEY:
-        return _DELEGATION_TASK_NAME
+    """Display name for a task key."""
     return next((name for key, name, _ in _all_aux_tasks() if key == task), task)
 
 
 def _save_aux_choice(task: str, *, provider: str, model: str = "", base_url: str = "",
                      api_key: str = "", reasoning_effort: Optional[str] = None) -> None:
     """Persist an aux task's four routing fields (timeout etc. untouched; main model config never
-    modified). ``delegation`` writes the top-level section, with "auto" stored as an empty provider.
-    ``reasoning_effort``: a level word or "" (provider default) to write; None leaves the key alone."""
+    modified). ``reasoning_effort``: a level word or "" (provider default) to write; None leaves the key alone."""
     from hermes_cli.config import load_config, save_config
     cfg = load_config()
-    if task == _DELEGATION_TASK_KEY:
-        entry = _ensure_dict_section(cfg, "delegation")
-        provider = "" if provider == "auto" else provider
-    else:
-        entry = _ensure_dict_section(_ensure_dict_section(cfg, "auxiliary"), task)
+    entry = _ensure_dict_section(_ensure_dict_section(cfg, "auxiliary"), task)
     entry["provider"] = provider
     entry["model"] = model or ""
     entry["base_url"] = base_url or ""
@@ -175,10 +145,7 @@ def _save_aux_choice(task: str, *, provider: str, model: str = "", base_url: str
 
 def _aux_task_takes_reasoning(task: str) -> bool:
     """Whether the task's config block honours ``reasoning_effort``. MoA slots and
-    ``memory_query_rewrite`` omit the key by design (``config_defaults._aux``); ``review``
-    routes through delegation which reads ``delegation.reasoning_effort``, not its own block."""
-    if task == _DELEGATION_TASK_KEY:
-        return True
+    ``memory_query_rewrite`` omit the key by design (``config_defaults._aux``)."""
     from hermes_cli.config_defaults import DEFAULT_CONFIG
     block = (DEFAULT_CONFIG.get("auxiliary") or {}).get(task)
     if isinstance(block, dict):
@@ -188,10 +155,9 @@ def _aux_task_takes_reasoning(task: str) -> bool:
 
 def _prompt_aux_reasoning_effort(task: str, current: str) -> Optional[str]:
     """Effort step for an aux task: a level, "none", "" (provider default / inherit parent), or None to
-    keep current. The empty-value row is "Inherit parent" for delegation (a child inherits the parent's
-    effort; wording from #105431 by @fangliquanflq) and "Provider default" for aux tasks."""
+    keep current."""
     from hermes_constants import VALID_REASONING_EFFORTS
-    label = "Inherit parent" if task == _DELEGATION_TASK_KEY else "Provider default"
+    label = "Provider default"
     return _prompt_reasoning_effort_selection(
         list(VALID_REASONING_EFFORTS), current_effort=current, default_label=label)
 
@@ -240,7 +206,7 @@ def _aux_config_menu() -> None:
              "  Nous Portal) if the main model is unavailable.  Override a",
              "  task below if you want it pinned to a specific provider/model.", "")
 
-        menu_tasks = _all_aux_tasks() + [(_DELEGATION_TASK_KEY, _DELEGATION_TASK_NAME, _DELEGATION_TASK_DESC)]
+        menu_tasks = _all_aux_tasks()
         name_col = max(len(name) for _, name, _ in menu_tasks) + 2
         desc_col = max(len(desc) for _, _, desc in menu_tasks) + 4
         entries = [
@@ -285,7 +251,7 @@ def _aux_select_for_task(task: str) -> None:
 
     # (slug, label, models); "auto" always first
     auto_marker = "  ← current" if current_provider == "auto" and not current_base_url else ""
-    auto_label = "auto (inherit main agent)" if task == _DELEGATION_TASK_KEY else "auto (recommended)"
+    auto_label = "auto (recommended)"
     entries: list[tuple[str, str, list[str]]] = [("__auto__", f"{auto_label}{auto_marker}", [])]
     entries.extend(format_aux_picker_entries(providers, current_provider=current_provider,
                                              current_base_url=current_base_url))

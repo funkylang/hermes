@@ -20,7 +20,6 @@ def _has_provider_env_config(content: str) -> bool:
 # (migrations live in config.py). (section, key, replacement)
 _DEPRECATED_CONFIG_KEYS: tuple[tuple[str, str, str], ...] = (
     ("display", "tool_progress_overrides", "display.platforms"),
-    ("delegation", "max_async_children", "delegation.max_concurrent_children"),
     ("compression", "summary_model", "auxiliary.compression"),
     ("compression", "summary_provider", "auxiliary.compression"), ("compression", "summary_base_url", "auxiliary.compression"),
 )

@@ -508,20 +508,6 @@ class CLIStreamMixin:
                 pass
             _cprint(line)
 
-        # A background delegate_task re-enters as a fresh turn when done; say so once so the
-        # idle prompt doesn't read as "nothing happened".
-        if function_name == "delegate_task":
-            try:
-                parsed = json.loads(function_result) if isinstance(function_result, str) else (function_result or {})
-            except Exception:
-                parsed = {}
-            if isinstance(parsed, dict) and parsed.get("status") == "dispatched" and parsed.get("mode") == "background":
-                n = parsed.get("count") or 1
-                key = "cli.stream.background_running_one" if n == 1 else "cli.stream.background_running_other"
-                try:
-                    _cprint(f"\033[2m{t(key, count=n)}\033[0m")
-                except Exception:
-                    pass
         snapshot = self._pending_edit_snapshots.pop(tool_call_id, None)
         try:
             from agent.display import render_edit_diff_with_delta

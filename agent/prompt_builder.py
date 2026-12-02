@@ -348,8 +348,6 @@ KANBAN_GUIDANCE = (
     "`kanban_comment` the context, then `kanban_block(reason=...)` so the task surfaces on the board as needing "
     "input.\n"
     "- Do not assign follow-up work to yourself. Assign it to the right specialist profile.\n"
-    "- Do not call `delegate_task` as a board substitute. `delegate_task` is for short reasoning subtasks inside your "
-    "own run; board tasks are for cross-agent handoffs that outlive one API loop."
 )
 
 TOOL_USE_ENFORCEMENT_GUIDANCE = get_behavior_prompt("tool_use_enforcement", 
@@ -397,15 +395,6 @@ TASK_COMPLETION_GUIDANCE = get_behavior_prompt("task_completion",
     "(different package manager, different approach, ask the user). NEVER substitute plausible-looking fabricated "
     "output (made-up data, invented file contents, synthesised API responses) for results you couldn't actually "
     "produce. Reporting a blocker honestly is always better than inventing a result."
-)
-
-ASYNC_HANDOFF_GUIDANCE = (
-    "# Async handoff\n"
-    "When delegate_task explicitly says background work will deliver its result only after you end the current turn, "
-    "ending the turn is the required handoff — not abandoning the task. Finish only work that does not depend on the "
-    "pending result, then give a brief status and stop so delivery can occur. Do not manufacture polling, no-op, "
-    "placeholder, or unrelated tool calls just to keep the turn open. Do not claim the pending result or task "
-    "completion before it is delivered."
 )
 
 # Universal parallel-tool-call guidance (ALL models): the runtime already executes independent calls

@@ -53,7 +53,7 @@ def _is_delegated_child_context() -> bool:
 
 def _is_dispatcher_owned_worker() -> bool:
     """False when HERMES_KANBAN_* is present but this execution does not own it
-    (delegate_task child, or a cron job fired in-process from a worker)."""
+    (a cron job fired in-process from a worker)."""
     try:
         from agent.delegation_context import is_dispatcher_owned_worker_context
         return is_dispatcher_owned_worker_context()
@@ -390,33 +390,6 @@ def _rewrite_browser_exec(td: Dict[str, Any], available: set) -> Optional[Dict[s
     return td if "terminal" in available else None
 
 
-def _rewrite_delegate_task(td: Dict[str, Any], available: set) -> Optional[Dict[str, Any]]:
-    """Trim the child-restrictions line to sibling tools actually present, or drop
-    the line when none apply, so the model never learns ghost vocabulary. Two
-    source variants exist (depth-off also names delegate_task itself); test the
-    longer one first because the sibling list is a substring of it."""
-    blocked_present = [t for t in ("clarify", "memory") if t in available]
-    if len(blocked_present) == 2:
-        return td
-    fn = td.get("function", {})
-    desc = fn.get("description", "")
-    for full, self_named in (("delegate_task, clarify, or memory", True), ("clarify or memory", False)):
-        if full in desc:
-            break
-    else:
-        return td
-    if blocked_present:
-        names = (["delegate_task"] if self_named else []) + blocked_present
-        replacement = " or ".join(names) if len(names) <= 2 else ", ".join(names[:-1]) + ", or " + names[-1]
-        desc = desc.replace(full, replacement)
-    else:
-        # Both variants end at the following newline.
-        start = desc.find("- Children cannot call " + full)
-        if start != -1:
-            desc = desc[:start] + desc[desc.index("\n", start) + 1:]
-    return {**td, "function": {**fn, "description": desc}}
-
-
 _VAULT_INPUT_TOOL_HINT = "the browser's input tool"
 
 
@@ -470,7 +443,6 @@ _DYNAMIC_SCHEMA_REWRITERS = {
     "browser_type": _rewrite_input_tool_for_vault,
     "browser_vault_list": _rewrite_browser_vault,
     "browser_vault_fill": _rewrite_browser_vault,
-    "delegate_task": _rewrite_delegate_task,
 }
 
 
@@ -604,7 +576,7 @@ def _resolve_active_context_length() -> int:
 # =============================================================================
 
 # Intercepted by the agent loop (need agent-level state); dispatch returns a stub error.
-_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search", "delegate_task"}
+_AGENT_LOOP_TOOLS = {"todo_list", "memory", "session_search"}
 
 # Legacy tool-name aliases accepted at every dispatch seam (old sessions/saved
 # prompts keep working); schemas advertise only new names.

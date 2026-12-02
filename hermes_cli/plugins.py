@@ -383,13 +383,6 @@ class PluginContext:
             self._llm = PluginLlm(plugin_id=self.plugin_id)
         return self._llm
 
-    @cached_property
-    def subagent_lifecycle(self) -> Any:
-        """Plugin-safe subagent lifecycle service: serializable handles and immutable snapshots,
-        never a live agent or private registry."""
-        from agent.subagent_lifecycle import SubagentLifecycleService, get_active_subagent_parent
-        return SubagentLifecycleService(get_active_subagent_parent)
-
     @property
     def profile_name(self) -> str:
         """Active profile name (``"default"``, the ``~/.hermes/profiles/<name>`` id, or ``"custom"``),

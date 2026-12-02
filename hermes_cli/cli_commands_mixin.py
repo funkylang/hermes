@@ -1593,24 +1593,6 @@ class CLICommandsMixin(CLICommandsSessionToolsMixin):
         tail = _t("refine.focus_suffix", focus=focus) if focus else ""
         _cp(f"  {_t('refine.started', focus=tail)}")
 
-    def _handle_review_command(self, cmd: str) -> None:
-        """Dispatch /review — snapshot the last N messages (+ argument text as instructions) and
-        spawn an independent reviewer subagent via async delegation; the review re-enters this
-        session as a normal delegation completion."""
-        prompt = _command_arg(cmd)
-        agent = getattr(self, "agent", None)
-        if agent is None:
-            return _cp(_dim_line(_t("review.nothing_yet")))
-        snapshot = list(getattr(self, "conversation_history", None) or [])
-        try:
-            from agent.review_engine import format_dispatch_note, start_review
-            result = start_review(agent, snapshot, prompt)
-        except ValueError as exc:
-            return _cp(_dim_line(str(exc)))
-        except Exception as exc:
-            return _cp(f"  {_t('review.failed', error=exc)}")
-        _cp(f"  {format_dispatch_note(result, prompt)}")
-
     # ---- /goal, /loop, /subgoal -----------------------------------------------------------
     def _handle_goal_command(self, cmd: str) -> None:
         from hermes_cli.goal_command import dispatch_goal_command

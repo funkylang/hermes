@@ -14,7 +14,6 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from agent.i18n import t
 
 _SKILLS_BLOCK_RE = re.compile(r"<available_skills>.*?</available_skills>", re.DOTALL)
-_SUBAGENT_TOOL_NAMES = frozenset({"delegate_task"})
 
 # A category at zero tokens is dropped from the payload, which reads as "not
 # configured" - true for MCP, memory and skills, and false for the
@@ -26,7 +25,7 @@ _SUBAGENT_TOOL_NAMES = frozenset({"delegate_task"})
 # here when zero is a MEASUREMENT of something every session has, not the
 # ABSENCE of something optional. "conversation" qualifies because a session
 # cannot not have a transcript, so zero means "nothing said yet" and is worth
-# showing. "mcp", "memory", "skills" and "subagent_definitions" do not: zero
+# showing. "mcp", "memory" and "skills" do not: zero
 # there means the user configured none, which is what dropping the row already
 # communicates, and a permanent 0-token row would be noise on most hosts.
 # "system_prompt" and "tool_definitions" are always present too but are never
@@ -41,7 +40,6 @@ _CATEGORIES = {
     "rules": ("var(--context-usage-rules)", "▩"),
     "skills": ("var(--context-usage-skills)", "▤"),
     "mcp": ("var(--context-usage-mcp)", "▥"),
-    "subagent_definitions": ("var(--context-usage-subagents)", "▦"),
     "memory": ("var(--context-usage-memory)", "▧"),
     "conversation": ("var(--context-usage-conversation)", "▨"),
 }
@@ -76,16 +74,14 @@ def _skills_block(stable: str) -> str:
     return m.group(0) if m else ""
 
 
-def _split_tools(tools: Sequence[dict]) -> Tuple[List[dict], List[dict], List[dict]]:
+def _split_tools(tools: Sequence[dict]) -> Tuple[List[dict], List[dict]]:
     builtin: List[dict] = []
     mcp: List[dict] = []
-    subagent: List[dict] = []
     for tool in tools:
         fn = tool.get("function") if isinstance(tool, dict) else None
         name = str((fn if isinstance(fn, dict) else tool).get("name") or "")
-        bucket = mcp if name.startswith("mcp_") else subagent if name in _SUBAGENT_TOOL_NAMES else builtin
-        bucket.append(tool)
-    return builtin, mcp, subagent
+        (mcp if name.startswith("mcp_") else builtin).append(tool)
+    return builtin, mcp
 
 
 def _memory_blocks(agent: Any) -> Tuple[str, str]:
@@ -154,14 +150,13 @@ def compute_session_context_breakdown(agent: Any, messages: Optional[List[dict]]
     system_prompt_text = _join(
         _strip_blocks(stable, skills_index), _strip_blocks(parts.get("volatile", "") or "", memory_block, user_block)
     )
-    builtin_tools, mcp_tools, subagent_tools = _split_tools(list(getattr(agent, "tools", None) or []))
+    builtin_tools, mcp_tools = _split_tools(list(getattr(agent, "tools", None) or []))
     tokens_by_id = {
         "system_prompt": _chars_to_tokens(system_prompt_text),
         "tool_definitions": _json_tokens(builtin_tools),
         "rules": _chars_to_tokens(parts.get("context", "") or ""),
         "skills": _chars_to_tokens(skills_index),
         "mcp": _json_tokens(mcp_tools),
-        "subagent_definitions": _json_tokens(subagent_tools),
         "memory": _chars_to_tokens(_join(memory_block, user_block)),
         "conversation": estimate_messages_tokens_rough(messages),
     }

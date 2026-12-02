@@ -1174,26 +1174,6 @@ class AIAgent(
     _drop_thinking_only_and_merge_users = _forward_static("agent.agent_runtime_helpers", "drop_thinking_only_and_merge_users")
 
     @staticmethod
-    def _cap_delegate_task_calls(tool_calls: list) -> list:
-        """Cap delegate_task calls in one turn at max_concurrent_children (non-delegate calls all kept);
-        returns the original list when nothing was truncated."""
-        from tools.delegate_tool import _get_max_concurrent_children
-        max_children = _get_max_concurrent_children()
-        delegate_count = sum(1 for tc in tool_calls if tc.function.name == "delegate_task")
-        if delegate_count <= max_children:
-            return tool_calls
-        kept_delegates, truncated = 0, []
-        for tc in tool_calls:
-            if tc.function.name == "delegate_task":
-                if kept_delegates >= max_children:
-                    continue
-                kept_delegates += 1
-            truncated.append(tc)
-        logger.warning("Truncated %d excess delegate_task call(s) to enforce "
-                       "max_concurrent_children=%d limit", delegate_count - max_children, max_children)
-        return truncated
-
-    @staticmethod
     def _deduplicate_tool_calls(tool_calls: list) -> list:
         """Drop duplicate (tool_name, arguments) pairs in one turn (first wins). Valid JSON arguments are
         canonicalized so key order/whitespace can't evade dedup; returns the original list when nothing was removed."""
@@ -1343,21 +1323,6 @@ class AIAgent(
             self._trim_after_tool_batch = False
             from hermes_cli.mem_trim import trim_memory
             trim_memory(reason="large tool result")
-
-    def _dispatch_delegate_task(self, function_args: dict) -> str:
-        """Single call site for delegate_task dispatch; new DELEGATE_TASK_SCHEMA fields are added only here."""
-        from tools.delegate_tool import _strip_model_hidden_task_fields, delegate_task as _delegate_task
-        # Top-level MODEL delegations always run in the background (handle returned, results re-enter as
-        # messages). An ORCHESTRATOR SUBAGENT (depth > 0) stays synchronous — it needs results in-turn and
-        # owns no gateway session. The schema-level `background` param is intentionally ignored.
-        return _delegate_task(
-            goal=function_args.get("goal"), context=function_args.get("context"),
-            tasks=_strip_model_hidden_task_fields(function_args.get("tasks")),
-            max_iterations=function_args.get("max_iterations"), role=function_args.get("role"),
-            background=not (getattr(self, "_delegate_depth", 0) > 0), images=function_args.get("images"),
-            action=function_args.get("action"),
-            subagent_id=function_args.get("subagent_id"), message=function_args.get("message"), parent_agent=self,
-        )
 
     _invoke_tool = _forward("agent.agent_runtime_helpers", "invoke_tool")
 

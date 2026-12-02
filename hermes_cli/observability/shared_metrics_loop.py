@@ -15,7 +15,6 @@ import contextvars
 import json
 import logging
 import threading
-from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator
 
 logger = logging.getLogger(__name__)
@@ -201,82 +200,6 @@ def record_curator_run(
     _emit(
         "CURATOR_RUN_MARK", curator_run_fields, trigger=trigger, outcome=outcome, counts=counts or {},
         hermes_home=hermes_home,
-    )
-
-
-# ---- delegation ------------------------------------------------------------------------------
-
-_SUCCESS_STATUSES = frozenset({"completed"})
-_CANCELLED_STATUSES = frozenset({"interrupted", "cancelled"})
-# Runs whose units never report back (a crashed async runner) must not grow this forever.
-_MAX_OPEN_DELEGATIONS = 256
-
-
-@dataclass
-class _DelegationRun:
-    expected: int
-    depth: int
-    hermes_home: str | None
-    statuses: list[Any] = field(default_factory=list)
-    background: bool = False
-
-
-_DELEGATIONS: dict[int, _DelegationRun] = {}
-_DELEGATIONS_LOCK = threading.Lock()
-
-
-def delegation_depth(depth: Any) -> str:
-    value = depth if isinstance(depth, int) and not isinstance(depth, bool) else 1
-    return str(max(1, value)) if value < 4 else "gte_4"
-
-
-def delegation_outcome(statuses: Iterable[Any]) -> str:
-    values = [_norm(s) for s in statuses]
-    succeeded = sum(s in _SUCCESS_STATUSES for s in values)
-    if values and succeeded == len(values):
-        return "success"
-    if succeeded:
-        return "partial"
-    return "cancelled" if any(s in _CANCELLED_STATUSES for s in values) else "failed"
-
-
-def delegation_run_fields(*, statuses: Any, depth: Any, background: Any, subagents: Any) -> dict[str, str]:
-    from .shared_metrics_contract import count_bucket
-
-    return {
-        "depth": delegation_depth(depth),
-        "mode": "background" if background is True else "foreground",
-        "outcome": delegation_outcome(statuses or ()),
-        "subagent_count_bucket": count_bucket(subagents if isinstance(subagents, int) else 0),
-    }
-
-
-def begin_delegation_run(call_key: object, *, subagents: int, depth: int) -> None:
-    """Open one delegate_task call; ``call_key`` is the object every unit of the call shares."""
-    if subagents <= 0:
-        return
-    run = _DelegationRun(expected=subagents, depth=depth, hermes_home=_current_home())
-    with _DELEGATIONS_LOCK:
-        while len(_DELEGATIONS) >= _MAX_OPEN_DELEGATIONS:
-            _DELEGATIONS.pop(next(iter(_DELEGATIONS)))
-        _DELEGATIONS[id(call_key)] = run
-
-
-def finish_delegation_unit(call_key: object, results: Iterable[Any], *, background: bool) -> None:
-    """Fold one joined unit into its call; the call's single row is emitted by its last unit."""
-    statuses = [r.get("status") if isinstance(r, dict) else None for r in results]
-    with _DELEGATIONS_LOCK:
-        run = _DELEGATIONS.get(id(call_key))
-        if run is None:
-            return
-        run.statuses.extend(statuses)
-        run.background = run.background or background
-        if len(run.statuses) < run.expected:
-            return
-        del _DELEGATIONS[id(call_key)]
-    _emit(
-        "DELEGATION_RUN_MARK", delegation_run_fields, statuses=run.statuses, depth=run.depth,
-        background=run.background, subagents=run.expected, hermes_home=run.hermes_home,
     )
 
 

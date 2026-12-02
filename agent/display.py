@@ -357,14 +357,6 @@ def redact_tool_args_for_display(tool_name: str, args: dict | None) -> dict | No
     return args
 
 
-def _delegate_task_goals(tasks: Any, *, per_goal_len: int) -> list[str]:
-    """One truncated goal string per dict task (``?`` when missing)."""
-    if not isinstance(tasks, list):
-        return []
-    raw_goals = (task.get("goal") for task in tasks if isinstance(task, dict))
-    return [_tail_trunc(("?" if g is None else _oneline(str(g))) or "?", per_goal_len) for g in raw_goals]
-
-
 def _browser_exec_step_label(args: dict, max_chars: int = 80) -> str | None:
     """User-friendly step label from browser_exec code's leading comment."""
     first = str(args.get("code", "") or "").strip().split("\n", 1)[0].strip()
@@ -379,18 +371,10 @@ _PRIMARY_ARGS = {
     "write_file": "path", "patch": "path", "search_files": "pattern", "browser_navigate": "url",
     "browser_click": "ref", "browser_type": "text", "image_generate": "prompt", "text_to_speech": "text",
     "vision_analyze": "question", "skill_view": "name", "skills_list": "category", "cronjob_manage": "action",
-    "execute_code": "code", "browser_exec": "code", "delegate_task": "goal",
+    "execute_code": "code", "browser_exec": "code",
     "skill_manage": "name",
 }
 _FALLBACK_PREVIEW_KEYS = ("query", "text", "command", "path", "name", "prompt", "code", "goal")
-
-
-def _delegate_action_preview(args: dict) -> str | None:
-    """Shared ``list/steer/stop <id>`` preview for delegate_task, or None for spawn calls."""
-    action = str(args.get("action") or "").strip().lower()
-    if action in ("list", "steer", "stop"):
-        return f"{action} {str(args.get('subagent_id') or '').strip()}".strip()
-    return None
 
 
 def _preview_browser_exec(args: dict, max_len: int) -> str | None:
@@ -398,20 +382,6 @@ def _preview_browser_exec(args: dict, max_len: int) -> str | None:
     if label is not None:
         return _tail_trunc(label, max_len)
     return _tail_trunc(_oneline(str(args.get("code", "") or "")), max_len) or None
-
-
-def _preview_delegate_task(args: dict, max_len: int) -> str | None:
-    action_preview = _delegate_action_preview(args)
-    tasks = args.get("tasks")
-    if action_preview is not None:
-        return _tail_trunc(action_preview, max_len)
-    if tasks and isinstance(tasks, list):
-        goals = _delegate_task_goals(tasks, per_goal_len=40)
-        preview = (t("display.preview.delegate_tasks", count=len(goals), goals=" | ".join(goals)) if goals
-                   else t("display.preview.delegate_parallel_tasks", count=len(tasks)))
-        return _tail_trunc(preview, max_len)
-    goal = args.get("goal", "")
-    return None if goal is None else _tail_trunc(_oneline(str(goal)), max_len) or None
 
 
 def _preview_process_manage(args: dict, _max_len: int) -> str | None:
@@ -484,7 +454,7 @@ def _preview_bridge_call(tool_name: str):
 # Tool-specific preview builders: f(args, max_len) -> preview. Tools not listed
 # fall through to the primary-argument lookup in build_tool_preview.
 _PREVIEW_BUILDERS = {
-    "browser_exec": _preview_browser_exec, "delegate_task": _preview_delegate_task,
+    "browser_exec": _preview_browser_exec,
     "process_manage": _preview_process_manage, "todo_list": _preview_todo_list,
     "terminal": _preview_shell("command"), "execute_code": _preview_shell("code"),
     "read_file": _preview_read_file, "memory": _preview_memory, "send_message": _preview_send_message,
@@ -541,7 +511,7 @@ _TOOL_VERB_TOOLS: frozenset[str] = frozenset({
     "web_search", "web_extract", "browser_navigate", "browser_click", "browser_type",
     "read_file", "write_file", "patch", "search_files", "terminal", "execute_code",
     "image_generate", "video_generate", "text_to_speech", "vision_analyze", "session_search",
-    "skill_view", "skills_list", "skill_manage", "delegate_task", "cronjob_manage", "clarify",
+    "skill_view", "skills_list", "skill_manage", "cronjob_manage", "clarify",
     "memory", "todo_list",
 })
 
@@ -1159,18 +1129,6 @@ def _cute_browser_exec(a: dict, _r) -> str:
     return _cute_row("🌐", "browser", _cute_trunc(_oneline(str(a.get("code", "") or ""))) if label is None else label)
 
 
-def _cute_delegate(a: dict, _r) -> str:
-    action_preview = _delegate_action_preview(a)
-    tasks = a.get("tasks")
-    if action_preview is not None:
-        return _cute_row("🔀", "delegate", _cute_trunc(action_preview))
-    if tasks and isinstance(tasks, list):
-        goals = _delegate_task_goals(tasks, per_goal_len=30)
-        joined = _cute_trunc(" | ".join(goals) if goals else t("display.cute.delegate_parallel"))
-        return _cute_row("🔀", "delegate", f"{len(goals) or len(tasks)}x: {joined}")
-    return _cute_row("🔀", "delegate", _cute_trunc(a.get("goal", "")))
-
-
 def _cute_process_manage(a: dict, _r) -> str:
     action, sid = a.get("action", "?"), a.get("session_id", "")[:12]
     return _cute_row("⚙️ ", "proc", t("display.cute.process_list") if action == "list" else f"{action} {sid}")
@@ -1216,7 +1174,6 @@ _CUTE_LINES = {
     "cronjob_manage": _cute_cronjob,
     "execute_code": _cute_execute_code,
     "browser_exec": _cute_browser_exec,
-    "delegate_task": _cute_delegate,
 }
 
 

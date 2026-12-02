@@ -88,14 +88,6 @@ class TestBuildToolPreview:
 
 
 
-    def test_delegate_task_batch_preview_respects_max_len(self):
-        result = build_tool_preview(
-            "delegate_task",
-            {"tasks": [{"goal": "A" * 80}, {"goal": "B" * 80}]},
-            max_len=30,
-        )
-        assert result is not None and len(result) <= 30
-
     def test_false_like_args_zero(self):
         """Non-dict falsy values should return None, not crash."""
         assert build_tool_preview("terminal", 0) is None

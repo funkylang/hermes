@@ -103,17 +103,6 @@ def _cli_worktree(project, tmp_path, monkeypatch):
     return wt, project, lambda: cli._cleanup_worktree(info)
 
 
-def _subagent_worktree(project, tmp_path, monkeypatch):
-    from tools.subagent_worktree import finalize_subagent_worktree
-    wt = _linked_worktree(project, tmp_path)
-    info = {"path": str(wt), "branch": "wt/t1", "repo_root": str(project),
-            "base_commit": _git("rev-parse", "HEAD", cwd=project)}
-
-    def remove():
-        assert finalize_subagent_worktree(info)["pruned"] is True
-    return wt, project, remove
-
-
 def _kanban_scratch(project, tmp_path, monkeypatch):
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
@@ -137,7 +126,7 @@ def _kanban_scratch(project, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("mock_pyright", [False, True], ids=["single-root", "multi-root"], indirect=True)
-@pytest.mark.parametrize("entry", [_kanban_worktree, _cli_worktree, _subagent_worktree, _kanban_scratch],
+@pytest.mark.parametrize("entry", [_kanban_worktree, _cli_worktree, _kanban_scratch],
                          ids=lambda f: f.__name__.strip("_"))
 def test_workspace_removal_releases_only_its_language_servers(entry, mock_pyright, project, tmp_path,
                                                                  monkeypatch):

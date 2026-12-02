@@ -455,10 +455,9 @@ class MemoryManager:
         self._providers.append(provider)
 
         # Core tool names are reserved: built-ins always win at agent init, so a shadowing
-        # provider tool would linger in ``_tool_to_provider`` and hijack dispatch.
-        # ``clarify``, ``delegate_task``). Reject it here, at the door, so it never enters the routing table
-        # at all — matching the built-ins-always-win invariant used by the TTS/browser/search provider
-        # registries. See #40466.
+        # provider tool would linger in ``_tool_to_provider`` and hijack dispatch. Reject it here,
+        # at the door, so it never enters the routing table at all — matching the built-ins-always-win
+        # invariant used by the TTS/browser/search provider registries. See #40466.
         from toolsets import _HERMES_CORE_TOOLS
 
         for raw_schema in schemas:

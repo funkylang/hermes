@@ -2256,7 +2256,6 @@ class TestAgentRuntimePostHookOwnershipSync:
         ("setup_mcp", {"server": "linear", "action": "install"}),
         ("manage_catalog", {"action": "search", "query": "blender"}),
         ("gui_tour", {"action": "stop"}),
-        ("delegate_task", {"goal": "Check the child path"}),
     )
 
     @pytest.mark.parametrize(("tool_name", "tool_args"), _CASES)
@@ -2322,11 +2321,6 @@ class TestAgentRuntimePostHookOwnershipSync:
 
         monkeypatch.setattr("tools.connectors.mcp._default_backend", _NoInstallBackend)
         monkeypatch.setattr(agent, "_get_session_db_for_recall", lambda: None)
-        monkeypatch.setattr(
-            agent,
-            "_dispatch_delegate_task",
-            lambda args: '{"ok":true}',
-        )
         agent._memory_manager = None
 
         assert tool_name in AGENT_RUNTIME_POST_HOOK_TOOL_NAMES

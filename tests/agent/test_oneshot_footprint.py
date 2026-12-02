@@ -49,17 +49,3 @@ def interactive_prompt(tmp_path, monkeypatch):
                                         skills_dir_override=_skills_dir(tmp_path))
     monkeypatch.setenv("HERMES_SINGLE_QUERY_SESSION", "1")
     return prompt
-
-
-def test_oneshot_delegation_budget_charges_total_children_then_refuses(oneshot, monkeypatch):
-    from tools import delegate_tool
-
-    monkeypatch.setattr(delegate_tool, "_get_oneshot_max_children", lambda: 2)
-    parent = type("P", (), {})()
-    assert delegate_tool._oneshot_spawn_budget(parent, 1) is None
-    assert delegate_tool._oneshot_spawn_budget(parent, 1) is None
-    err = delegate_tool._oneshot_spawn_budget(parent, 1)
-    assert err and "oneshot_max_children" in err
-    # Interactive sessions are never charged, whatever the count.
-    monkeypatch.delenv("HERMES_SINGLE_QUERY_SESSION")
-    assert delegate_tool._oneshot_spawn_budget(parent, 50) is None

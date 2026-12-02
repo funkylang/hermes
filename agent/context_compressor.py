@@ -1734,12 +1734,6 @@ def _sum_web_extract(name, args, content, content_len, line_count):
     return f"[web_extract] {first} ({content_len:,} chars)" + _result_failure_suffix(content)
 
 
-def _sum_delegate_task(name, args, content, content_len, line_count):
-    goal = _str_arg(args, "goal")
-    goal = goal if len(goal) <= 60 else goal[:57] + "..."
-    return f"[delegate_task] '{goal}' ({content_len:,} chars result)" + _result_failure_suffix(content)
-
-
 def _sum_execute_code(name, args, content, content_len, line_count):
     code_str = _str_arg(args, "code")
     code_preview = code_str[:60].replace("\n", " ") + ("..." if len(code_str) > 60 else "")
@@ -1982,7 +1976,6 @@ _TOOL_RESULT_SUMMARIZERS = {
     ),
     "web_search": _sum_template("[web_search] query='{query}' ({content_len:,} chars result)", query="?"),
     "web_extract": _sum_web_extract,
-    "delegate_task": _sum_delegate_task,
     "execute_code": _sum_execute_code,
     "skill_view": _sum_skill_view,
     "skills_list": _sum_skills_list,

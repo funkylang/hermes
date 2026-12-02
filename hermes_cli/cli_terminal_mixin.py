@@ -132,9 +132,6 @@ class CLITerminalMixin:
         """
         if getattr(self, "_terminal_io_broken", False):
             return
-        monitor = getattr(self, "_subagent_monitor", None)
-        if monitor is not None:
-            monitor.invalidate()
         app = getattr(self, "_app", None)
         if app is not None:
             self._app_invalidate(app, "paint_now", swallow=True)
@@ -387,10 +384,6 @@ class CLITerminalMixin:
         a debounced timer so the bar returns during idle; next-submit stays a fast path.
         """
         try:
-            # A debounced composer resize can arrive after the alternate screen opens.
-            # Its erase/replay belongs to the suspended composer, not the monitor.
-            if getattr(getattr(self, '_subagent_monitor', None), 'opening', False):
-                return
             from cli import _replay_output_history, _terminal_reflows
             self._status_bar_suppressed_after_resize = True
             try:

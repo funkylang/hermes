@@ -50,7 +50,6 @@ class TurnFacadeMixin:
         from agent.prompt_cache_scope import declared_conversation_scope_safe
         from agent.relay_cwd import resolve_relay_scope_cwds
         from agent.review_idle_queue import QUEUE as _review_queue
-        from agent.subagent_lifecycle import bind_subagent_parent
         from agent.interrupt_scope import track_in_interrupt_scope
         from agent.turn_facade_lease import admit_durable_turn_lease, carry_unadmitted_user_message
         from hermes_cli.observability.relay_shared_metrics import finish_task_run, start_task_run
@@ -64,11 +63,6 @@ class TurnFacadeMixin:
         }
         relay_turn_id = f"{session_id or 'session'}:{effective_task_id}:{uuid.uuid4().hex[:8]}"
         self._relay_pending_turn_id = relay_turn_id
-        relay_parent_session_id = (
-            str(getattr(self, "_parent_session_id", None) or "")
-            if task_context["platform"] == "subagent"
-            else ""
-        )
         relay_lease = relay_turn = lease = None
         # Scope tokens start None: early returns leave the try before the set_*() calls and
         # the finally resets each one unconditionally.
@@ -105,7 +99,6 @@ class TurnFacadeMixin:
             relay_lease = relay_runtime.SESSION_COORDINATOR.acquire_conversation(
                 profile_key=relay_runtime.current_profile_key(),
                 session_id=task_context["session_id"], platform=task_context["platform"],
-                parent_session_id=relay_parent_session_id,
                 model=str(getattr(self, "model", None) or ""),
                 session_cwd=relay_session_cwd,
                 turn_cwd=relay_turn_cwd,
@@ -140,7 +133,7 @@ class TurnFacadeMixin:
 
             # Keep the ContextVar scope local (agent tokens may be observed from another thread).
             # A host that owns this thread (Hermes Console) may cancel the turn cross-thread.
-            with bind_subagent_parent(self), scoped_runtime_main({}), track_in_interrupt_scope(self):
+            with scoped_runtime_main({}), track_in_interrupt_scope(self):
                 try:
                     if lease is not None:
                         lease.start()
