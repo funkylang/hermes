@@ -148,10 +148,15 @@ def _apply_output_transform_hook(command, output, returncode, task_id, env_type)
     return output
 
 
-def _truncate_head_tail(output: str) -> str:
+def _truncate_head_tail(output: str, is_error: bool = False) -> str:
+    """Truncate output with head/tail split. Error output gets a higher limit
+    (100K vs 50K default) since error details are more valuable to see."""
     from tools.tool_output_limits import get_max_bytes
     from tools.tool_output_truncate import truncate_head_tail
-    return truncate_head_tail(output, get_max_bytes())
+    
+    # Double the budget for error messages - they're what we care about most
+    max_bytes = get_max_bytes() * (2 if is_error else 1)
+    return truncate_head_tail(output, max_bytes)
 
 
 def _failure_hint(command: str, returncode: int, output: str, exit_note) -> Optional[str]:
@@ -227,7 +232,8 @@ def finalize_foreground_result(
     returncode = result.get("returncode", 0)
     output, sudo_auth_failed, sudo_cache_cleared = _sudo_annotations(command, output, env_type)
     output = _apply_output_transform_hook(command, output, returncode, effective_task_id, env_type)
-    output = _truncate_head_tail(output)
+    # Use higher truncation limit for errors (100K vs 50K) - error messages matter more
+    output = _truncate_head_tail(output, is_error=(returncode != 0))
     # Strip ANSI so the model never copies escapes into file writes, then
     # redact secrets; redact_terminal_output is command-aware (env-dump
     # commands get the KEY=value pass, source/config dumps skip it).
