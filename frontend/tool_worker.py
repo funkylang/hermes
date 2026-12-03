@@ -47,8 +47,10 @@ def spawn_tool_worker(tool_name, tool_args, session_id, task_id=None):
     result_read_fd, result_write_fd = os.pipe()
     pid = os.fork()
     if pid == 0:
-        # CHILD image: route stdout onto the pipe and run the tool.
-        # Never touches any other inherited fd (TUI, io_object, sockets).
+        # CHILD image: route stdout onto the pipe and run the tool. Never touches
+        # any other inherited fd (TUI, io_object, sockets). Cleanup on /stop / exit
+        # kills this whole process subtree by walking /proc (see superhermes), so
+        # no per-worker process-group juggling is needed here.
         wire_result_pipe(result_write_fd, result_read_fd)
         run_child_tool_call(tool_name, tool_args, session_id, task_id)
         # unreachable — run_child_tool_call ends with os._exit(0)

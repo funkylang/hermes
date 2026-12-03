@@ -12,11 +12,13 @@ Architecture (one event loop, single-threaded):
 
 Run:  python3 frontend/superhermes.py     (from the hermes repo root, any TTY)
 Quit: Ctrl-C or /quit
+Stop: /stop  (interrupts an in-flight response / tool round)
 """
 
 import atexit
 import json
 import os
+import signal
 import socket
 import sys
 from pathlib import Path
@@ -398,6 +400,58 @@ class Superhermes:
         if len(self.tool_results) >= len(self.round_tool_calls):
             self._finalize_tool_round()
 
+    def _kill_process_tree(self, root_pid):
+        """Send SIGKILL to root_pid and EVERY descendant process.
+
+        Walks /proc to find all descendants regardless of process group / session.
+        This is required because hermes' terminal tool setsid()s the commands it
+        runs — so killing only the worker (or its process group) would orphan the
+        actual command. Pure stdlib (no subprocess), called only on /stop / exit.
+        """
+        children = {}
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry}/stat", "rb") as f:
+                    stat = f.read().decode("ascii", errors="ignore")
+                ppid = int(stat.rsplit(")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue  # process vanished or unreadable
+            children.setdefault(ppid, []).append(int(entry))
+
+        # BFS from root_pid to collect the whole subtree.
+        pids = []
+        queue = [root_pid]
+        while queue:
+            pid = queue.pop()
+            pids.append(pid)
+            queue.extend(children.get(pid, []))
+
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass  # already gone
+
+    def _cleanup_tool_workers(self):
+        """Terminate and reap any in-flight tool workers (and their subprocesses).
+
+        Used on /stop and on exit so we never leave orphaned worker processes.
+        P1 workers are all one-shot, so killing them (and what they spawned) is
+        safe. (P2's background / owner workers would need different handling.)
+        """
+        for fd_id in list(self.tool_workers.keys()):
+            worker = self.tool_workers.pop(fd_id)
+            pid = worker["pid"]
+            # Kill the worker's whole process subtree, not just its PID: a tool
+            # (e.g. terminal) may have spawned commands that setid() away from us.
+            self._kill_process_tree(pid)
+            try:
+                os.waitpid(pid, 0)
+            except ChildProcessError:
+                pass  # already reaped by _on_tool_worker_closed
+
     def _finalize_tool_round(self):
         """Append the assistant tool_call msg + results to history; re-request."""
         # Assistant message carrying the tool calls (OpenAI format).
@@ -475,6 +529,45 @@ class Superhermes:
         self._stream_started = False
         self.draw_status("thinking...")
         self._register_ai_socket()
+
+    def _stop_current(self):
+        """Interrupt the in-flight request / tool round; return to a clean state.
+
+        Runs from on_submit (outside get_events), so mutating self.io_obj here is
+        safe — the same place AI_DONE and worker forks already happen.
+        """
+        io = self.io_obj
+        # Detach + close the AI socket (if open).
+        if io is not None and "ai" in io.fds:
+            del io.fds["ai"]
+            io.contexts.pop("ai", None)
+            io.read_jobs = [r for r in io.read_jobs if r[0] != "ai"]
+        if self.ai_sock:
+            try:
+                self.ai_sock.close()
+            except OSError:
+                pass
+            self.ai_sock = None
+        # Detach each worker's fd from the event loop, then kill + reap them.
+        if io is not None and self.tool_workers:
+            worker_fds = list(self.tool_workers.keys())
+            for fd_id in worker_fds:
+                rfd = io.fds.pop(fd_id, None)
+                if rfd is not None:
+                    try:
+                        os.close(rfd)
+                    except OSError:
+                        pass
+            io.read_jobs = [r for r in io.read_jobs if r[0] not in worker_fds]
+        self._cleanup_tool_workers()
+        # Reset round / stream state.
+        self.pending_tool_round = False
+        self.agent_streaming = False
+        self._stream_started = False
+        self.round_tool_calls = []
+        self.tool_results = {}
+        self.draw_status("stopped")
+        self._render_composer()
 
     def print_error(self, text):
         self.box.print_text_box(LineKind.ERROR, text)
@@ -770,6 +863,10 @@ class Superhermes:
         if text == "/quit":
             self.exiting = True
             return
+        # /stop: interrupt an in-flight request / tool round (stays running).
+        if text == "/stop":
+            self._stop_current()
+            return
         self.print_user_message(text)
         if not self.agent_streaming:
             self.start_ai_request(text)
@@ -870,6 +967,8 @@ class Superhermes:
         except KeyboardInterrupt:
             pass
         finally:
+            # Never leave in-flight tool workers orphaned when we exit.
+            self._cleanup_tool_workers()
             if self.ai_sock:
                 try:
                     self.ai_sock.close()
