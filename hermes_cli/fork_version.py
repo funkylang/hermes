@@ -6,4 +6,4 @@
 # printed in the startup banner and `hermes --version` so a deployed tree — which has
 # no .git, being content-based — can identify the exact build it runs.
 
-FORK_VERSION = "2026-12-02 20:45:05 Increase error display limits for better debugging visibility"
+FORK_VERSION = "2026-12-03 16:46:56 Inject agent personal RULES.md from memories into system prompt"

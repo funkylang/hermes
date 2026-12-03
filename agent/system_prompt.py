@@ -560,10 +560,12 @@ def _memory_blocks(agent: Any) -> List[Tuple[str, str]]:
     provenance label in lockstep — the label is derived from what actually got
     appended, never from a parallel re-check."""
     blocks: List[Tuple[str, str]] = []
-    # Hand-edited standing files (HISTORY -> MEMORY/USER order), so stable index
-    # content precedes the churning scratch pad. RULES moved out of memories:
-    # shared rules now lead the prompt from <HERMES_HOME>/rules (see rules_block).
-    for filename, title in (("HISTORY.md", "HISTORY (project index)"),):
+    # Hand-edited memories/ standing files (RULES -> HISTORY -> MEMORY/USER
+    # order), so stable personal content precedes the churning scratch pad.
+    # Systemwide rules live OUTSIDE memories, in <HERMES_HOME>/rules
+    # (see rules_block); this is the agent's OWN personal RULES.md only.
+    for filename, title in (("RULES.md", "RULES (personal permanent rules)"),
+                            ("HISTORY.md", "HISTORY (project index)"),):
         block = _memories_file_block(agent, filename, title)
         if block:
             blocks.append(block)

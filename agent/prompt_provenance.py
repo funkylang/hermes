@@ -163,7 +163,7 @@ HARDCODED_CONSTANTS = {
 
 
 def memories_file_block(agent: Any, filename: str, title: str) -> Optional[Tuple[str, str]]:
-    """A hand-edited memories/ context file (HISTORY.md), injected
+    """A hand-edited memories/ context file (RULES.md, HISTORY.md), injected
     before MEMORY.md.
 
     No store/entry model and no API: the file itself is the source of truth
