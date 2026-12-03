@@ -30,9 +30,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from io_object import IoObject, get_events            # noqa: E402
 from pyterm import Terminal, KeyScanner, EditWindow   # noqa: E402
 from pyterm import display_width                      # noqa: E402
-from pyterm import CYAN_LIGHT, BLUE_LIGHT, WHITE, GREY  # noqa: E402
+from pyterm import GREY                               # noqa: E402
 from pyterm.keys import Key                           # noqa: E402
 import prompt_bridge as pb                            # noqa: E402
+from box_display import BoxPrinter, LineKind, hex_to_rgb  # noqa: E402
+from box_display import kind_infos                        # noqa: E402
 
 # Maximum rows the composer band may grow to (it is anchored at its bottom).
 EDIT_MAX_ROWS = 6
@@ -55,8 +57,8 @@ class Superhermes:
         self.output_win = self.term.window(1, self.height - 2)
         # Composer: multi-line band anchored just above the status bar.
         # Grows up to EDIT_MAX_ROWS rows; a floating "Input" header rule sits
-        # directly above it (see print_header_line). The editor's RETURN inserts
-        # a newline natively — ALT-RETURN submits (intercepted in run()).
+        # directly above it (see print_composer_header). The editor's RETURN
+        # inserts a newline natively — ALT-RETURN submits (intercepted in run()).
         self.editor = EditWindow(
             self.term, anchor_row=self.height - 1, max_height=EDIT_MAX_ROWS,
             grow="up")
@@ -65,7 +67,6 @@ class Superhermes:
 
         self.exiting = False
         self.agent_streaming = False
-        self._prev_stream_colour = None  # outer colour restored at stream end
         self.io_obj = None  # set in run() so on_submit can register the socket
 
         # ── AI backend setup ────────────────────────────────────────
@@ -76,6 +77,9 @@ class Superhermes:
         api_key = model_cfg.get("api_key") or ""
         key_env = model_cfg.get("key_env") or ""
         self.api_key = api_key or os.environ.get(key_env, "")
+
+        # Box renderer for conversation output (hermes-style layout).
+        self.box = BoxPrinter(self.output_win, agent_name=self._resolve_agent_name(cfg))
 
         ctx = pb.PromptContext(
             model=self.model,
@@ -99,11 +103,32 @@ class Superhermes:
 
     # ── Rendering ────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _resolve_agent_name(cfg):
+        """Display name for RESPONSE box headers.
+
+        Mirrors hermes' get_agent_name(): config ``agent.name`` first, then the
+        legacy top-level ``name``, else "Hermes".
+        """
+        agent_cfg = cfg.get("agent")
+        if isinstance(agent_cfg, dict):
+            name = agent_cfg.get("name")
+            if isinstance(name, str) and name.strip():
+                return name.strip()
+        name = cfg.get("name")
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+        return "Hermes"
+
     def draw_header(self):
         self.term.clear_screen()
-        self.output_win.activate()
-        self._print_output("superhermes", WHITE)
-        self._print_output(f"(model: {self.model})", GREY)
+        win = self.output_win
+        win.activate()
+        win.draw_colour = None
+        win.clear_colour = None
+        win.println("superhermes")
+        win.draw_colour = GREY
+        win.println(f"(model: {self.model})")
 
     def draw_status(self, text):
         self.term.put("", 1, self.height)
@@ -112,12 +137,9 @@ class Superhermes:
         self.term.put(text.ljust(self.term.width), 1, self.height)
         self.term.reset_colours()
 
-    # Composer-box header rule: white on dark blue, ─ fill (hermes INPUT kind).
-    _HDR_SYMBOL = "\u2500"
-    _HDR_FG = (255, 255, 255)
-    _HDR_BG = (24, 43, 66)   # 182B42
-
-    def print_header_line(self, title="Input"):
+    # Composer-box header rule: derived from the INPUT kind in the shared
+    # box palette (box_display.kind_infos), so it never drifts from the boxes.
+    def print_composer_header(self, title="Input"):
         """Draw the input-box header rule floating just above the composer band.
 
         Mirrors hermes' box-header style: {symbol*5} {title} {symbol fill}, with
@@ -125,6 +147,7 @@ class Superhermes:
         top row, so it rises and falls as the composer grows and shrinks. When it
         moves, its previous row is cleared so no stale rule is left behind.
         """
+        info = kind_infos[LineKind.INPUT.value]
         layout = self.editor.layout()
         if not layout:
             return
@@ -141,13 +164,13 @@ class Superhermes:
             self.term.write_raw(f"\x1b[{old_row};1H\x1b[2K")
 
         width = self.term.width
-        prefix = self._HDR_SYMBOL * 5
+        prefix = info.symbol * 5
         label_part = f" {title} "
         fill_count = max(width - display_width(prefix) - display_width(label_part), 0)
-        line = prefix + label_part + self._HDR_SYMBOL * fill_count
+        line = prefix + label_part + info.symbol * fill_count
 
-        fg = self._HDR_FG
-        bg = self._HDR_BG
+        fg = hex_to_rgb(info.text_colour)
+        bg = hex_to_rgb(info.background_colour)
         seq = (f"\x1b[{row};1H"
                f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]}m"
                f"\x1b[48;2;{bg[0]};{bg[1]};{bg[2]}m")
@@ -170,7 +193,7 @@ class Superhermes:
         """
         self._sync_output_region()
         self.editor.render()
-        self.print_header_line()
+        self.print_composer_header()
         # The header draw was the last thing to move the real cursor; bring it
         # back to the input point (the model already agrees with this).
         crow, ccol = self.editor.cursor_position()
@@ -208,32 +231,21 @@ class Superhermes:
             self.term.set_scroll_region(self.output_win.top, bottom)
 
     def print_user_message(self, text):
-        # Multi-line composer text: indent continuation lines so the message
-        # block stays visually associated with its [You] marker.
-        first, _, rest = text.partition("\n")
-        display = "[You] " + first
-        if rest:
-            display += "\n" + "\n".join("      " + ln for ln in rest.split("\n"))
-        self._print_output(display, CYAN_LIGHT)
+        # Render the submitted message as an INPUT box in the output area.
+        self.box.print_text_box(LineKind.INPUT, text)
 
     def print_agent_message(self, text):
         """Print a complete agent message (non-streamed response)."""
-        self._print_output("[Agent] " + text, BLUE_LIGHT)
+        self.box.print_text_box(LineKind.RESPONSE, text)
 
-    # Streaming agent output: append tokens to current output line.
+    # Streaming agent output: tokens stream into an open RESPONSE box.
     def _stream_agent_token(self, delta_text):
-        """Stream a token using word-safe wrapping."""
-        win = self.output_win
+        """Stream a token into the active response box."""
         if not getattr(self, "_stream_started", False):
-            # First token: keep the window on BLUE_LIGHT for the WHOLE stream.
-            # Restoring it per-token would leave draw_colour=None when
-            # finish_wrapped() flushes the held-back tail at stream end —
-            # that text would render in the default colour instead of blue.
-            self._prev_stream_colour = win.draw_colour
-            win.draw_colour = BLUE_LIGHT
-            win.print("[Agent] ")
+            # First token: open the response box (header rule + colours).
+            self.box.stream_start(LineKind.RESPONSE)
             self._stream_started = True
-        win.print_wrapped(delta_text)
+        self.box.stream_text_token(delta_text)
 
     def _finish_agent_stream(self):
         """End the streaming response, flushing any remaining wrapped text."""
@@ -242,26 +254,14 @@ class Superhermes:
         if self.ai_sse_line_buf.strip():
             self._process_sse_lines(self.ai_sse_line_buf + "\n")
         if getattr(self, "_stream_started", False):
-            win = self.output_win
-            # draw_colour is still BLUE_LIGHT here (set at stream start), so
-            # the final flush continues in the stream's colour.
-            win.finish_wrapped()
-            win.draw_colour = getattr(self, "_prev_stream_colour", None)
+            # finish_stream() flushes held-back text and restores window colours.
+            self.box.finish_stream()
         self._stream_started = False
         self.agent_streaming = False
         self.draw_status("ready")
 
     def print_error(self, text):
-        self._print_output("[Error] " + text, (220, 60, 60))  # red
-
-    def _print_output(self, text, colour):
-        win = self.output_win
-        prev = win.draw_colour
-        win.draw_colour = colour
-        try:
-            win.println(text)
-        finally:
-            win.draw_colour = prev
+        self.box.print_text_box(LineKind.ERROR, text)
 
     # ── AI backend ───────────────────────────────────────────────────────
 
