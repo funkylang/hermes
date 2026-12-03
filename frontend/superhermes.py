@@ -33,8 +33,12 @@ from pyterm import display_width                      # noqa: E402
 from pyterm import GREY                               # noqa: E402
 from pyterm.keys import Key                           # noqa: E402
 import prompt_bridge as pb                            # noqa: E402
+# Imported at startup (conventional init) so forked tool workers inherit it
+# via os.fork() instead of paying a ~1s re-import on every single tool call.
+import model_tools                                    # noqa: E402
 from box_display import BoxPrinter, LineKind, hex_to_rgb  # noqa: E402
 from box_display import kind_infos                        # noqa: E402
+import tool_worker                                       # noqa: E402
 
 # Maximum rows the composer band may grow to (it is anchored at its bottom).
 EDIT_MAX_ROWS = 6
@@ -90,6 +94,20 @@ class Superhermes:
             valid_tool_names={"memory"},
         )
         self.system_prompt = pb.SessionPromptBuilder(ctx).system_prompt
+        # Tool schemas for the model API (hermes' exact interface, unchanged).
+        self.tools = model_tools.get_tool_definitions()
+
+        # Conversation history: user / assistant / tool messages only. The
+        # system prompt is prepended at request time, never stored here.
+        self.messages = []
+        self._assistant_buffer = ""  # current response text (for history)
+        self._tool_calls_buf = []   # current response tool-call fragments
+
+        # Tool loop state: workers for the in-flight round of tool calls.
+        self.tool_workers = {}       # fd_id -> {pid, tc, buffer, envelope}
+        self.round_tool_calls = []   # this round's full tool_call list
+        self.tool_results = {}       # tool_call_id -> raw result JSON string
+        self.pending_tool_round = False  # set inside get_events; forked in run()
 
         # AI socket state (one request at a time)
         self.ai_sock = None
@@ -237,6 +255,7 @@ class Superhermes:
     def print_agent_message(self, text):
         """Print a complete agent message (non-streamed response)."""
         self.box.print_text_box(LineKind.RESPONSE, text)
+        self._assistant_buffer = text  # non-streamed: save for history on finish
 
     # Streaming agent output: tokens stream into an open RESPONSE box.
     def _stream_agent_token(self, delta_text):
@@ -245,6 +264,7 @@ class Superhermes:
             # First token: open the response box (header rule + colours).
             self.box.stream_start(LineKind.RESPONSE)
             self._stream_started = True
+        self._assistant_buffer += delta_text  # keep a copy for history
         self.box.stream_text_token(delta_text)
 
     def _finish_agent_stream(self):
@@ -258,7 +278,203 @@ class Superhermes:
             self.box.finish_stream()
         self._stream_started = False
         self.agent_streaming = False
-        self.draw_status("ready")
+
+        if self._tool_calls_buf:
+            # Model wants to run tools. We must NOT fork here: this runs inside
+            # get_events(), whose state was already cloned — registering fds on
+            # self.io_obj now would be lost. Instead, flag it so run()'s AI_DONE
+            # handler forks after get_events returns (when state is synced).
+            self.draw_status("tooling...")
+            self.pending_tool_round = True
+        else:
+            self._append_assistant_history()
+            self.draw_status("ready")
+
+    def _append_assistant_history(self):
+        """Store this response's text so later turns have full context.
+
+        Called on stream finish (both streamed and non-streamed). A response that
+        produced no text (e.g. it was pure tool calls) adds nothing yet — its
+        assistant+tool_calls message is appended in the tool loop instead.
+        """
+        text = self._assistant_buffer.strip()
+        if text:
+            self.messages.append({"role": "assistant", "content": text})
+        self._assistant_buffer = ""
+
+    # ── Tool loop (forked workers over pipes) ─────────────────────────────
+
+    def print_tool_call(self, name, args):
+        """Render a tool invocation the model is about to run."""
+        summary = f"{name} {json.dumps(args)}"
+        self.box.print_text_box(LineKind.TOOL_CALL, summary)
+
+    def print_tool_result(self, name, result):
+        """Render a tool result box (truncated so large outputs stay readable)."""
+        text = result if isinstance(result, str) else json.dumps(result)
+        if len(text) > 1000:
+            text = text[:1000] + " …[truncated]"
+        self.box.print_text_box(LineKind.TOOL_RESULT, f"{name} →\n{text}")
+
+    def _start_tool_round(self):
+        """Fork a worker for each tool call in the just-finished response.
+
+        Non-blocking: fork() and pipe() return immediately; results arrive later
+        as events on each worker's pipe (read via io_object).
+        """
+        self.round_tool_calls = list(self._tool_calls_buf)
+        self._tool_calls_buf = []  # consumed for this round
+
+        io_obj = self.io_obj
+        for i, tc in enumerate(self.round_tool_calls):
+            name = tc["function"]["name"]
+            raw_args = tc["function"]["arguments"]
+            try:
+                args = json.loads(raw_args) if raw_args else {}
+            except json.JSONDecodeError:
+                args = {"__raw_arguments__": raw_args}  # defensive
+
+            self.print_tool_call(name, args)
+
+            pid, read_fd = tool_worker.spawn_tool_worker(
+                name, args, session_id="superhermes-session")
+            fd_id = f"tw{i}"
+            io_obj.fds[fd_id] = read_fd
+            io_obj.read_jobs.append((fd_id, self._tool_worker_read_handler))
+            self.tool_workers[fd_id] = {
+                "pid": pid, "tc": tc, "buffer": b"", "envelope": None,
+            }
+
+    def _tool_worker_read_handler(self, io_obj, fd_id, data):
+        """io_object read handler: accumulate a worker's NDJSON result line."""
+        worker = self.tool_workers.get(fd_id)
+        if not worker:
+            return None
+        worker["buffer"] += data
+        # Parse complete NDJSON line(s); the worker writes exactly one.
+        while b"\n" in worker["buffer"]:
+            line, worker["buffer"] = worker["buffer"].split(b"\n", 1)
+            if not line.strip():
+                continue
+            try:
+                worker["envelope"] = json.loads(line.decode("utf-8"))
+            except json.JSONDecodeError:
+                pass  # partial JSON still arriving; wait for more data
+
+    def _on_tool_worker_closed(self, io_obj, fd_id):
+        """Worker pipe hit EOF: reap it, record its result, check round state."""
+        worker = self.tool_workers.pop(fd_id, None)
+        if not worker:
+            return
+        # Reap the exited child and drop its fd from the event loop.
+        try:
+            os.waitpid(worker["pid"], 0)
+        except OSError:
+            pass
+        read_fd = io_obj.fds.pop(fd_id, None)
+        if read_fd is not None:
+            try:
+                os.close(read_fd)
+            except OSError:
+                pass
+
+        tc = worker["tc"]
+        tc_id = tc.get("id") or ""
+        envelope = worker["envelope"]
+        # Defensive: if the handler never saw a complete newline, try once more.
+        if envelope is None and worker["buffer"].strip():
+            try:
+                envelope = json.loads(worker["buffer"].decode("utf-8").strip())
+            except json.JSONDecodeError:
+                envelope = None
+        # The raw tool result JSON string (handle_function_call's return value).
+        self.tool_results[tc_id] = (envelope or {}).get(
+            "result", '{"error": "no result from worker"}')
+
+        name = tc["function"]["name"]
+        self.print_tool_result(name, self.tool_results[tc_id])
+
+        # When every tool call in this round has returned, finalize and re-request.
+        if len(self.tool_results) >= len(self.round_tool_calls):
+            self._finalize_tool_round()
+
+    def _finalize_tool_round(self):
+        """Append the assistant tool_call msg + results to history; re-request."""
+        # Assistant message carrying the tool calls (OpenAI format).
+        assistant_msg = {
+            "role": "assistant",
+            "content": self._assistant_buffer.strip() or None,
+            "tool_calls": [
+                {"id": tc.get("id"), "type": "function",
+                 "function": {"name": tc["function"]["name"],
+                              "arguments": tc["function"]["arguments"]}}
+                for tc in self.round_tool_calls
+            ],
+        }
+        self.messages.append(assistant_msg)
+        for tc in self.round_tool_calls:
+            tc_id = tc.get("id") or ""
+            result = self.tool_results.get(tc_id, "")
+            # Truncate huge results so they don't blow up the prompt.
+            if len(result) > 8000:
+                result = result[:8000] + "…[truncated]"
+            self.messages.append(
+                {"role": "tool", "tool_call_id": tc_id, "content": result})
+
+        # Reset round state and continue the conversation (no new user message).
+        self.round_tool_calls = []
+        self.tool_results = {}
+        self._assistant_buffer = ""
+        self._continue_with_tool_results()
+
+    def _continue_with_tool_results(self):
+        """Re-request with existing history (tool results included), no new user msg."""
+        url = urlparse(self.base_url)
+        host = url.hostname or "localhost"
+        port = url.port or 80
+        path = (url.path.rstrip("/") if url.path else "") + "/v1/chat/completions"
+
+        messages = [{"role": "system", "content": self.system_prompt}] + self.messages
+        kwargs = pb.build_api_kwargs(
+            "chat_completions", self.model, messages,
+            tools=self.tools, base_url=self.base_url,
+        )
+        kwargs["stream"] = True
+        body = json.dumps(kwargs).encode("utf-8")
+
+        lines = [
+            f"POST {path} HTTP/1.1",
+            f"Host: {host}:{port}",
+            "Content-Type: application/json",
+            "Accept: text/event-stream, application/json",
+            "Connection: close",
+        ]
+        if self.api_key:
+            lines.append("Authorization: Bearer " + self.api_key)
+        lines.append(f"Content-Length: {len(body)}")
+        lines.append("")
+        http_request = ("\r\n".join(lines).encode("utf-8") + b"\r\n" + body)
+
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        try:
+            sock.connect((host, port))
+            self.ai_phase = "connected"
+            sock.sendall(http_request)
+        except BlockingIOError:
+            self.ai_phase = "connecting"
+            self.ai_pending_request = http_request
+
+        self.ai_sock = sock
+        self.ai_buffer = b""
+        self.ai_sse_line_buf = ""
+        self.ai_headers_parsed = False
+        self.ai_is_chunked = False
+        self.ai_content_length = None
+        self.agent_streaming = True
+        self._stream_started = False
+        self.draw_status("thinking...")
+        self._register_ai_socket()
 
     def print_error(self, text):
         self.box.print_text_box(LineKind.ERROR, text)
@@ -272,12 +488,15 @@ class Superhermes:
         port = url.port or 80
         path = (url.path.rstrip("/") if url.path else "") + "/v1/chat/completions"
 
-        messages = [
-            {"role": "system", "content": self.system_prompt},
-            {"role": "user", "content": user_text},
-        ]
+        # This turn's user message joins the history once; tool-loop re-requests
+        # (P1 step 5) reuse self.messages without appending again.
+        self.messages.append({"role": "user", "content": user_text})
+        self._assistant_buffer = ""  # accumulate this response for history
+        self._tool_calls_buf = []   # accumulate streamed tool-call fragments
+        messages = [{"role": "system", "content": self.system_prompt}] + self.messages
         kwargs = pb.build_api_kwargs(
-            "chat_completions", self.model, messages, base_url=self.base_url
+            "chat_completions", self.model, messages,
+            tools=self.tools, base_url=self.base_url,
         )
         # Frontend requirement: we render streamed tokens (print_wrapped), so
         # always request SSE. The upstream transport doesn't take stream as a
@@ -411,12 +630,38 @@ class Superhermes:
             except json.JSONDecodeError:
                 continue
             for choice in chunk.get("choices", []):
-                delta = (choice.get("delta") or {}).get("content")
-                if delta:
-                    self._stream_agent_token(delta)
+                d = choice.get("delta") or {}
+                if d.get("content"):
+                    self._stream_agent_token(d["content"])
+                # Tool calls stream as fragments keyed by index; merge them here.
+                for tc in d.get("tool_calls") or []:
+                    self._merge_tool_call_delta(tc)
 
-        # Store only the partial remainder back in the buffer.
+        # Store only the partial remainder back in the buffer (method-level).
         self.ai_sse_line_buf = partial
+
+    def _merge_tool_call_delta(self, tc):
+        """Merge one streamed tool_call fragment by its index.
+
+        OpenAI streams tool calls incrementally: id and function.name usually
+        appear once (first sighting), while function.arguments is built up
+        across several chunks. We accumulate both so the full call can be
+        reconstructed when the response finishes.
+        """
+        idx = tc.get("index", 0)
+        buf = self._tool_calls_buf
+        # Grow the buffer so there is a slot at index idx.
+        while len(buf) <= idx:
+            buf.append({"id": None, "type": "function",
+                        "function": {"name": "", "arguments": ""}})
+        entry = buf[idx]
+        if tc.get("id"):
+            entry["id"] = tc["id"]
+        fn = tc.get("function") or {}
+        if fn.get("name"):
+            entry["function"]["name"] += fn["name"]
+        if fn.get("arguments"):
+            entry["function"]["arguments"] += fn["arguments"]
 
     def _find_header_end(self):
         """Index just past the header/body separator, or None if incomplete."""
@@ -608,6 +853,17 @@ class Superhermes:
                         # The stream ended at its own last glyph; move the
                         # hardware cursor back to the composer now.
                         self._render_composer()
+
+                        # Fork tool workers here (NOT inside get_events, where
+                        # registering their fds on self.io_obj would be lost to
+                        # the clone). State is synced now, so this works.
+                        if self.pending_tool_round:
+                            self.pending_tool_round = False
+                            self._start_tool_round()
+
+                    elif event_type == "CLOSED" and fd_id in self.tool_workers:
+                        # A tool worker's pipe hit EOF (it exited); finalize it.
+                        self._on_tool_worker_closed(io_obj, fd_id)
 
                 if changed:
                     self._render_composer()
