@@ -108,6 +108,11 @@ class Superhermes:
         # Tool loop state: workers for the in-flight round of tool calls.
         self.tool_workers = {}       # fd_id -> {pid, tc, buffer, envelope}
         self.round_tool_calls = []   # this round's full tool_call list
+        # Owner workers (P2): background processes live in the forked worker
+        # that spawned them (its registry copy holds the live Popens). A
+        # session_id -> fd_id map routes process_manage calls back to them.
+        self.owner_workers = {}      # session_id -> owning worker's fd_id
+        self._owner_cmd_seq = 0      # monotonic ids for routed owner commands
         self.tool_results = {}       # tool_call_id -> raw result JSON string
         self.pending_tool_round = False  # set inside get_events; forked in run()
 
@@ -191,11 +196,13 @@ class Superhermes:
 
         fg = hex_to_rgb(info.text_colour)
         bg = hex_to_rgb(info.background_colour)
-        seq = (f"\x1b[{row};1H"
-               f"\x1b[38;2;{fg[0]};{fg[1]};{fg[2]}m"
-               f"\x1b[48;2;{bg[0]};{bg[1]};{bg[2]}m")
+        # Position through the model-aware primitive (CUP also syncs pyterm's
+        # cursor state; raw CUPs elsewhere would leave its wrap flag stale).
+        self.term.reposition(row, 1)
+        self.term.set_draw_colour(fg)
+        self.term.set_clear_colour(bg)
         # Background to EOL, then full reset so following output is unaffected.
-        self.term.write_raw(f"{seq}{line}\x1b[0K\x1b[0m")
+        self.term.write_raw(f"{line}\x1b[0K\x1b[0m")
         self._header_row = row
 
     def _render_composer(self):
@@ -215,9 +222,10 @@ class Superhermes:
         self.editor.render()
         self.print_composer_header()
         # The header draw was the last thing to move the real cursor; bring it
-        # back to the input point (the model already agrees with this).
+        # back to the input point (reposition also keeps pyterm's cursor model
+        # in sync, so output writes never see a stale wrap state).
         crow, ccol = self.editor.cursor_position()
-        self.term.write_raw(f"\x1b[{crow};{ccol}H")
+        self.term.reposition(crow, ccol)
 
     def _composer_box_top(self):
         """Top row of the composer box (its floating header), or None if empty."""
@@ -318,11 +326,22 @@ class Superhermes:
             text = text[:1000] + " …[truncated]"
         self.box.print_text_box(LineKind.TOOL_RESULT, f"{name} →\n{text}")
 
+    def print_process_notification(self, session_id, text):
+        """Render a background-process event relayed by an owner worker."""
+        if not text:
+            return
+        header = f"process {session_id}" if session_id else "process"
+        self.box.print_text_box(LineKind.PROCESS, f"{header} →\n{text}")
+
     def _start_tool_round(self):
         """Fork a worker for each tool call in the just-finished response.
 
         Non-blocking: fork() and pipe() return immediately; results arrive later
         as events on each worker's pipe (read via io_object).
+
+        P2 routing: a process_manage call whose session_id is held by a live
+        owner worker is sent over that worker's command pipe instead of forking
+        — only the owner's registry copy knows the background process.
         """
         self.round_tool_calls = list(self._tool_calls_buf)
         self._tool_calls_buf = []  # consumed for this round
@@ -338,67 +357,149 @@ class Superhermes:
 
             self.print_tool_call(name, args)
 
-            pid, read_fd = tool_worker.spawn_tool_worker(
+            if name == "process_manage" and args.get("session_id"):
+                owner_fd = self.owner_workers.get(str(args["session_id"]))
+                if owner_fd is not None and owner_fd in self.tool_workers:
+                    self._route_to_owner(owner_fd, tc)
+                    continue
+
+            pid, read_fd, cmd_fd = tool_worker.spawn_tool_worker(
                 name, args, session_id="superhermes-session")
             fd_id = f"tw{i}"
             io_obj.fds[fd_id] = read_fd
             io_obj.read_jobs.append((fd_id, self._tool_worker_read_handler))
             self.tool_workers[fd_id] = {
                 "pid": pid, "tc": tc, "buffer": b"", "envelope": None,
+                "cmd_fd": cmd_fd,          # command pipe (owner commands only)
+                "pending_cmds": {},        # seq id -> tc routed to an owner
             }
 
+    def _route_to_owner(self, fd_id, tc):
+        """Send one tool call over an owner worker's command pipe.
+
+        The reply arrives later as a "response" NDJSON line matched by seq id
+        (see _tool_worker_read_handler). If the write fails the owner already
+        died: deliver a tool error for this call instead of losing it.
+        """
+        worker = self.tool_workers[fd_id]
+        seq = self._owner_cmd_seq
+        self._owner_cmd_seq += 1
+        try:
+            tool_worker.send_owner_command(
+                worker["cmd_fd"], seq, tc["function"]["name"],
+                json.loads(tc["function"]["arguments"])
+                if tc["function"]["arguments"] else {})
+        except OSError as exc:
+            self._deliver_tool_result(tc, json.dumps(
+                {"error": f"owner worker gone: {exc}"}))
+            return
+        worker["pending_cmds"][seq] = tc
+
+    def _deliver_tool_result(self, tc, result):
+        """Record one tool result, render it, finalize the round if complete."""
+        self.tool_results[tc.get("id") or ""] = result
+        self.print_tool_result(tc["function"]["name"], result)
+        # Round is done when EVERY one of its calls has a recorded result —
+        # forked and/or routed. A late routed reply after finalize (empty
+        # round) must never re-trigger it, so an empty round returns False.
+        if self.round_tool_calls and all(
+            (t.get("id") or "") in self.tool_results for t in self.round_tool_calls):
+            self._finalize_tool_round()
+
     def _tool_worker_read_handler(self, io_obj, fd_id, data):
-        """io_object read handler: accumulate a worker's NDJSON result line."""
+        """io_object read handler: parse a worker's NDJSON lines.
+
+        Three line types (see tool_worker protocol):
+          result   - the initial call finished (envelope); may carry
+                     owned_sessions -> this worker is now their owner.
+          response - reply to a routed command; matched by seq id.
+          sideband - background-process notification relayed by an owner.
+        """
         worker = self.tool_workers.get(fd_id)
         if not worker:
             return None
         worker["buffer"] += data
-        # Parse complete NDJSON line(s); the worker writes exactly one.
         while b"\n" in worker["buffer"]:
             line, worker["buffer"] = worker["buffer"].split(b"\n", 1)
             if not line.strip():
                 continue
             try:
-                worker["envelope"] = json.loads(line.decode("utf-8"))
-            except json.JSONDecodeError:
-                pass  # partial JSON still arriving; wait for more data
+                msg = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                # A tool that strays a non-NDJSON print onto our pipe: drop the
+                # bad line and keep parsing — never clog the parser on it.
+                continue
+            if not isinstance(msg, dict) or msg.get("type") != "response":
+                # One-shot workers emit exactly one result; owners may emit
+                # result (once) + responses + sidebands. Keep only the result.
+                if msg.get("type") == "result":
+                    worker["envelope"] = msg
+                    self._register_owner(worker, fd_id, msg)
+                elif msg.get("type") == "sideband":
+                    self.print_process_notification(
+                        msg.get("session_id", ""), msg.get("text", ""))
+                continue
+            tc = worker["pending_cmds"].pop(msg.get("id"), None)
+            if tc is None:
+                continue  # unknown/late seq id
+            result = msg.get("result") or json.dumps(
+                {"error": msg.get("error", "no result from owner worker")})
+            self._deliver_tool_result(tc, result)
+
+    def _register_owner(self, worker, fd_id, envelope):
+        """Promote a worker to owner of the sessions it just registered.
+
+        Hermes' process registry is in-memory per process: background sessions
+        spawned in a forked child exist ONLY in that child's copy (Popen
+        handles + reader threads). Keep the worker alive as long as superhermes
+        needs to route commands at it — we never close its command pipe until
+        it exits, and session ids map back here for routing.
+        """
+        for sid in envelope.get("owned_sessions") or []:
+            self.owner_workers[sid] = fd_id
 
     def _on_tool_worker_closed(self, io_obj, fd_id):
         """Worker pipe hit EOF: reap it, record its result, check round state."""
         worker = self.tool_workers.pop(fd_id, None)
         if not worker:
             return
-        # Reap the exited child and drop its fd from the event loop.
+        # Reap the exited child; close both pipe ends on our side.
         try:
             os.waitpid(worker["pid"], 0)
         except OSError:
             pass
-        read_fd = io_obj.fds.pop(fd_id, None)
-        if read_fd is not None:
-            try:
-                os.close(read_fd)
-            except OSError:
-                pass
+        for close_fd in (io_obj.fds.pop(fd_id, None), worker.get("cmd_fd")):
+            if close_fd is not None:
+                try:
+                    os.close(close_fd)
+                except OSError:
+                    pass
 
+        # De-register the sessions this owner held (it can no longer serve).
+        for sid in [s for s, f in self.owner_workers.items() if f == fd_id]:
+            del self.owner_workers[sid]
+
+        # A dead owner's still-pending routed calls get an error, not silence.
         tc = worker["tc"]
-        tc_id = tc.get("id") or ""
+        for routed_tc in worker.get("pending_cmds", {}).values():
+            self._deliver_tool_result(
+                routed_tc, json.dumps({"error": "owner worker exited early"}))
+
         envelope = worker["envelope"]
         # Defensive: if the handler never saw a complete newline, try once more.
         if envelope is None and worker["buffer"].strip():
             try:
-                envelope = json.loads(worker["buffer"].decode("utf-8").strip())
+                parsed = json.loads(worker["buffer"].decode("utf-8").strip())
+                if parsed.get("type") == "result":
+                    envelope = parsed
             except json.JSONDecodeError:
                 envelope = None
+        if envelope is not None:
+            self._register_owner(worker, fd_id, envelope)
+
         # The raw tool result JSON string (handle_function_call's return value).
-        self.tool_results[tc_id] = (envelope or {}).get(
-            "result", '{"error": "no result from worker"}')
-
-        name = tc["function"]["name"]
-        self.print_tool_result(name, self.tool_results[tc_id])
-
-        # When every tool call in this round has returned, finalize and re-request.
-        if len(self.tool_results) >= len(self.round_tool_calls):
-            self._finalize_tool_round()
+        self._deliver_tool_result(
+            tc, (envelope or {}).get("result", '{"error": "no result from worker"}'))
 
     def _kill_process_tree(self, root_pid):
         """Send SIGKILL to root_pid and EVERY descendant process.
@@ -434,15 +535,20 @@ class Superhermes:
             except OSError:
                 pass  # already gone
 
-    def _cleanup_tool_workers(self):
-        """Terminate and reap any in-flight tool workers (and their subprocesses).
+    def _cleanup_tool_workers(self, include_owners=False):
+        """Terminate and reap in-flight tool workers (and their subprocesses).
 
-        Used on /stop and on exit so we never leave orphaned worker processes.
-        P1 workers are all one-shot, so killing them (and what they spawned) is
-        safe. (P2's background / owner workers would need different handling.)
+        Used on exit so we never leave orphaned worker processes. With
+        include_owners=True (exit path) owner workers die too — when superhermes
+        goes, its background world goes with it. On /stop only one-shot workers
+        are popped before this runs, so owners survive there.
         """
         for fd_id in list(self.tool_workers.keys()):
             worker = self.tool_workers.pop(fd_id)
+            if not include_owners and any(
+                    f == fd_id for f in self.owner_workers.values()):
+                self.tool_workers[fd_id] = worker  # keep: it's an owner
+                continue
             pid = worker["pid"]
             # Kill the worker's whole process subtree, not just its PID: a tool
             # (e.g. terminal) may have spawned commands that setid() away from us.
@@ -451,6 +557,12 @@ class Superhermes:
                 os.waitpid(pid, 0)
             except ChildProcessError:
                 pass  # already reaped by _on_tool_worker_closed
+            cmd_fd = worker.get("cmd_fd")
+            if cmd_fd is not None:
+                try:
+                    os.close(cmd_fd)
+                except OSError:
+                    pass
 
     def _finalize_tool_round(self):
         """Append the assistant tool_call msg + results to history; re-request."""
@@ -548,14 +660,23 @@ class Superhermes:
             except OSError:
                 pass
             self.ai_sock = None
-        # Detach each worker's fd from the event loop, then kill + reap them.
+        # Detach + kill only ONE-SHOT workers; leave owner workers and their
+        # background children alone: /stop cancels this turn, not the user's
+        # long-running processes (open question 3 — decided: never touch them).
         if io is not None and self.tool_workers:
-            worker_fds = list(self.tool_workers.keys())
+            owner_fds = {f for f in self.owner_workers.values()}
+            worker_fds = [f for f in self.tool_workers if f not in owner_fds]
             for fd_id in worker_fds:
                 rfd = io.fds.pop(fd_id, None)
                 if rfd is not None:
                     try:
                         os.close(rfd)
+                    except OSError:
+                        pass
+                cmd_fd = self.tool_workers[fd_id].get("cmd_fd")
+                if cmd_fd is not None:
+                    try:
+                        os.close(cmd_fd)
                     except OSError:
                         pass
             io.read_jobs = [r for r in io.read_jobs if r[0] not in worker_fds]
@@ -968,7 +1089,7 @@ class Superhermes:
             pass
         finally:
             # Never leave in-flight tool workers orphaned when we exit.
-            self._cleanup_tool_workers()
+            self._cleanup_tool_workers(include_owners=True)
             if self.ai_sock:
                 try:
                     self.ai_sock.close()
@@ -993,7 +1114,7 @@ class Superhermes:
         row = self.output_win.row
         if row >= self.height:
             row = self.height - 1
-        self.term.write_raw(f"\x1b[{row};1H")
+        self.term.reposition(row, 1)
 
 
 def main():

@@ -33,6 +33,7 @@ class LineKind(Enum):
     TOOL_RESULT = auto()  # Tool result
     RESPONSE = auto()     # Final agent response
     ERROR = auto()        # Errors and server failures
+    PROCESS = auto()      # Background process notifications (owner workers)
 
 
 @dataclass(frozen=True)
@@ -54,6 +55,7 @@ kind_infos = [
     KindInfo("Result", "┄", "7BC47F", "1B2A1B", 0),               # TOOL_RESULT
     KindInfo("Agent", "─", "DCA000", "1C1A14", 0),                # RESPONSE (label replaced by agent name)
     KindInfo("Error", "┄", "FF5252", "2A1515", 0),                # ERROR (hermes Failure styling)
+    KindInfo("Process", "┆", "8AB4F8", "16222E", 0),              # PROCESS (bg-process events)
 ]
 
 
@@ -219,7 +221,9 @@ class BoxPrinter:
         """Render a complete box: header rule + all wrapped content lines."""
         self.print_header_line(kind, duration=duration)
         width = max(self.box_width(), 20)
-        for raw_line in (text or "").split("\n"):
+        # Strip trailing newlines: they would each render as an empty row.
+        text = (text or "").rstrip("\n")
+        for raw_line in text.split("\n"):
             if not raw_line:
                 # Blank row (background only).
                 self._emit_line(kind, "")
@@ -243,6 +247,7 @@ class BoxPrinter:
         self.win.draw_colour = hex_to_rgb(info.text_colour)
         self.win.clear_colour = hex_to_rgb(info.background_colour)
         self._current_kind = kind
+        self._deferred_nl = ""  # hold back a final stream newline (see below)
         self.print_header_line(kind)
 
     def stream_text_token(self, text):
@@ -251,16 +256,38 @@ class BoxPrinter:
         Delegates to pyterm's word-safe streaming (Window.print_wrapped), so
         tokens appear as they arrive and words never split across display
         lines.
+
+        A trailing newline is deferred by one token: a model that ends its
+        stream with "\\n" would otherwise leave the cursor on an empty row,
+        visible as a blank line at the box's end. The deferred newline is
+        real content as soon as more text follows (a paragraph break), so it
+        is flushed then; only at finish_stream() is a still-pending one
+        dropped.
         """
         if self._current_kind is None or not text:
             return
-        self.win.print_wrapped(text)
+        if text.endswith("\n"):
+            # Hold back the final newline: only real content if more text
+            # follows on a later token. (Earlier newlines in this chunk are
+            # paragraph breaks and stream normally.)
+            pending = self._deferred_nl + text[:-1]
+            self._deferred_nl = "\n"
+        else:
+            pending = self._deferred_nl + text
+            self._deferred_nl = ""
+        if pending:
+            self.win.print_wrapped(pending)
 
     def finish_stream(self):
-        """Close the current streaming box: flush held text, restore colours."""
+        """Close the current streaming box: flush held text, restore colours.
+
+        A still-deferred trailing newline is dropped on purpose — at stream
+        end it terminates the last line rather than starting a blank one.
+        """
         if self._current_kind is None:
             return
         self.win.finish_wrapped()
+        self._deferred_nl = ""
         self._current_kind = None
         prev = getattr(self, "_prev_colours", (None, None))
         self.win.draw_colour, self.win.clear_colour = prev
