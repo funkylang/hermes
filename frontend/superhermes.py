@@ -13,6 +13,9 @@ Architecture (one event loop, single-threaded):
 Run:  python3 frontend/superhermes.py     (from the hermes repo root, any TTY)
 Quit: Ctrl-C or /quit
 Stop: /stop  (interrupts an in-flight response / tool round)
+New:  /new   (reset the conversation to a fresh session, hermes /reset)
+Sessions live in hermes' state.db like the CLI does: previous-session
+context is carried over on launch, and every turn is persisted.
 """
 
 import atexit
@@ -38,6 +41,9 @@ import prompt_bridge as pb                            # noqa: E402
 # Imported at startup (conventional init) so forked tool workers inherit it
 # via os.fork() instead of paying a ~1s re-import on every single tool call.
 import model_tools                                    # noqa: E402
+# Session persistence (P3): the same state.db the hermes CLI uses.
+from hermes_state import SessionDB                    # noqa: E402
+from hermes_state_ids import new_session_id           # noqa: E402
 from box_display import BoxPrinter, LineKind, hex_to_rgb  # noqa: E402
 from box_display import kind_infos                        # noqa: E402
 import tool_worker                                       # noqa: E402
@@ -87,12 +93,35 @@ class Superhermes:
         # Box renderer for conversation output (hermes-style layout).
         self.box = BoxPrinter(self.output_win, agent_name=self._resolve_agent_name(cfg))
 
+        # ── Session persistence (P3) ─────────────────────────────────────
+        # Same state.db as the hermes CLI, same lifecycle conventions: a
+        # fresh id per launch, previous-session context injected like
+        # hermes' own first-call behaviour (0 head + 16 tail), rows appended
+        # at turn boundaries (concept doc, option a). All best-effort: if
+        # the DB is unavailable the TUI still works, just unpersisted.
+        try:
+            self.session_db = SessionDB()
+        except Exception:
+            self.session_db = None
+        self.session_id = new_session_id() if self.session_db else "superhermes-session"
+        if self.session_db:
+            try:
+                self.session_db.ensure_session(
+                    self.session_id, source="superhermes", model=self.model)
+                from agent.session_context_loader import get_previous_session_context
+                self._prev_ctx_note = get_previous_session_context(
+                    self.session_db, self.session_id)
+            except Exception:
+                self._prev_ctx_note = None
+        else:
+            self._prev_ctx_note = None
+
         ctx = pb.PromptContext(
             model=self.model,
             hermes_home=Path.home() / ".hermes",
             cwd=str(Path.cwd()),
             config=cfg,
-            session_id="superhermes-session",
+            session_id=self.session_id,
             valid_tool_names={"memory"},
         )
         self.system_prompt = pb.SessionPromptBuilder(ctx).system_prompt
@@ -101,7 +130,7 @@ class Superhermes:
 
         # Conversation history: user / assistant / tool messages only. The
         # system prompt is prepended at request time, never stored here.
-        self.messages = []
+        self.messages = list(self._prev_ctx_note or [])
         self._assistant_buffer = ""  # current response text (for history)
         self._tool_calls_buf = []   # current response tool-call fragments
 
@@ -115,6 +144,9 @@ class Superhermes:
         self._owner_cmd_seq = 0      # monotonic ids for routed owner commands
         self.tool_results = {}       # tool_call_id -> raw result JSON string
         self.pending_tool_round = False  # set inside get_events; forked in run()
+        # Messages submitted while a turn is in flight: processed FIFO after the
+        # turn fully completes (no tools pending), like the hermes CLI's queue.
+        self.queued_messages = []    # submitted text waiting for an idle turn
 
         # AI socket state (one request at a time)
         self.ai_sock = None
@@ -123,6 +155,7 @@ class Superhermes:
         self.ai_buffer = b""          # accumulated raw body bytes (post-headers)
         self.ai_sse_line_buf = ""     # partial SSE line across recv boundaries
         self.ai_headers_parsed = False  # one-shot header-parse latch per request
+        self._http_error = False       # set by _extract_body on a 4xx/5xx answer
         self.ai_is_chunked = False    # Transfer-Encoding: chunked?
         self.ai_content_length = None # Content-Length, or None
 
@@ -299,6 +332,10 @@ class Superhermes:
         else:
             self._append_assistant_history()
             self.draw_status("ready")
+            # NB: no queue flush here — this runs inside get_events, before
+            # run()'s AI_DONE handler has closed the finished socket. Flushing
+            # now would hand run() the WRONG socket to close (it would kill the
+            # brand-new request just started instead of the one that finished).
 
     def _append_assistant_history(self):
         """Store this response's text so later turns have full context.
@@ -310,6 +347,7 @@ class Superhermes:
         text = self._assistant_buffer.strip()
         if text:
             self.messages.append({"role": "assistant", "content": text})
+            self._persist_message("assistant", text)
         self._assistant_buffer = ""
 
     # ── Tool loop (forked workers over pipes) ─────────────────────────────
@@ -364,7 +402,7 @@ class Superhermes:
                     continue
 
             pid, read_fd, cmd_fd = tool_worker.spawn_tool_worker(
-                name, args, session_id="superhermes-session")
+                name, args, session_id=self.session_id)
             fd_id = f"tw{i}"
             io_obj.fds[fd_id] = read_fd
             io_obj.read_jobs.append((fd_id, self._tool_worker_read_handler))
@@ -578,6 +616,11 @@ class Superhermes:
             ],
         }
         self.messages.append(assistant_msg)
+        # Persist exactly what goes into history (P3): assistant row with its
+        # tool_calls, then one tool row per call (same truncated content).
+        self._persist_message(
+            "assistant", assistant_msg["content"],
+            tool_calls=assistant_msg["tool_calls"])
         for tc in self.round_tool_calls:
             tc_id = tc.get("id") or ""
             result = self.tool_results.get(tc_id, "")
@@ -586,6 +629,7 @@ class Superhermes:
                 result = result[:8000] + "…[truncated]"
             self.messages.append(
                 {"role": "tool", "tool_call_id": tc_id, "content": result})
+            self._persist_message("tool", result, tool_call_id=tc_id)
 
         # Reset round state and continue the conversation (no new user message).
         self.round_tool_calls = []
@@ -635,6 +679,7 @@ class Superhermes:
         self.ai_buffer = b""
         self.ai_sse_line_buf = ""
         self.ai_headers_parsed = False
+        self._http_error = False
         self.ai_is_chunked = False
         self.ai_content_length = None
         self.agent_streaming = True
@@ -689,9 +734,54 @@ class Superhermes:
         self.tool_results = {}
         self.draw_status("stopped")
         self._render_composer()
+        # NOTE: deliberately do NOT flush queued messages here — the user
+        # stopped on purpose; queued text waits for the next natural turn end.
 
     def print_error(self, text):
         self.box.print_text_box(LineKind.ERROR, text)
+
+    # ── Session persistence (P3) ─────────────────────────────────────────
+
+    def _persist_message(self, role, content=None, **kwargs):
+        """Append one conversation row to state.db; never fatal to the TUI.
+
+        Turn-boundary sqlite writes are the P3 design decision (concept doc,
+        option a): local WAL writes are sub-millisecond and match hermes' own
+        inline persistence style. A DB error must never kill the loop, so it
+        is swallowed — the conversation continues unpersisted for that row.
+        """
+        if not self.session_db:
+            return
+        try:
+            self.session_db.append_message(
+                self.session_id, role, content=content, **kwargs)
+        except Exception:
+            pass
+
+    def _start_new_session(self):
+        """/new — hermes' /reset semantics: end this session's row, open a
+        fresh one and re-seed its previous-session context (0+16)."""
+        if self.session_db:
+            try:
+                sess = self.session_db.get_session(self.session_id)
+                if sess and not sess.get("ended_at"):
+                    self.session_db.end_session(self.session_id, "new_session")
+            except Exception:
+                pass
+        try:
+            fresh = new_session_id() if self.session_db else "superhermes-session"
+            prev_ctx = []
+            if self.session_db:
+                self.session_db.ensure_session(
+                    fresh, source="superhermes", model=self.model)
+                from agent.session_context_loader import get_previous_session_context
+                prev_ctx = list(get_previous_session_context(
+                    self.session_db, fresh))
+        except Exception:
+            fresh, prev_ctx = "superhermes-session", []
+        self.session_id = fresh
+        self.messages = prev_ctx
+        self.box.print_text_box(LineKind.INPUT, "/new — conversation reset")
 
     # ── AI backend ───────────────────────────────────────────────────────
 
@@ -749,6 +839,7 @@ class Superhermes:
         self.ai_buffer = b""
         self.ai_sse_line_buf = ""
         self.ai_headers_parsed = False
+        self._http_error = False
         self.ai_is_chunked = False
         self.ai_content_length = None
         self.agent_streaming = True
@@ -785,7 +876,11 @@ class Superhermes:
         self.ai_buffer += data
         body_bytes = self._extract_body()
         if not body_bytes:
-            return events  # Still waiting for more data
+            if self._http_error:
+                # Server answered an error status: go through the normal
+                # AI_DONE cleanup (run() closes the socket, resets state).
+                events.append(("AI_DONE", "ai", None))
+            return events  # else: still waiting for more data
 
         # Detect response format: SSE stream ("data:" lines) vs single JSON object
         if body_bytes.lstrip().startswith(b"data:") or b"\ndata:" in body_bytes:
@@ -908,14 +1003,13 @@ class Superhermes:
             # Check status code for errors
             status_line = raw_headers.split("\r\n")[0] if raw_headers else ""
             if any(code in status_line for code in ["400", "401", "403", "404", "429", "500"]):
+                # Signal the caller to emit AI_DONE so run() performs the
+                # standard cleanup (detach + close socket, reset state).
+                # Closing here directly would strand the "ai" entry in the
+                # io object and leave agent_streaming stuck.
+                self._http_error = True
                 self.print_error(f"Server error: {status_line}")
                 self._finish_agent_stream()
-                try:
-                    if self.ai_sock:
-                        self.ai_sock.close()
-                except OSError:
-                    pass
-                self.ai_sock = None
                 return b""
 
             self.ai_is_chunked = "chunked" in raw_headers.lower()
@@ -988,10 +1082,38 @@ class Superhermes:
         if text == "/stop":
             self._stop_current()
             return
+        # /new: reset the conversation to a fresh session (hermes /reset).
+        if text == "/new":
+            self._start_new_session()
+            return
+        # A turn is in flight: queue instead of dropping — the text would be
+        # silently lost otherwise (and its User box + DB row would lie).
+        if self.agent_streaming or self.pending_tool_round:
+            self.queued_messages.append(text)
+            n = len(self.queued_messages)
+            self.draw_status(f"queued ({n} waiting)")
+            return
         self.print_user_message(text)
+        self._persist_message("user", text)
         if not self.agent_streaming:
             self.start_ai_request(text)
             self._register_ai_socket()
+
+    def _flush_queued_message(self):
+        """After a turn completes idle, send the next queued message (if any).
+
+        Only natural turn end (run()'s AI_DONE branch without a tool round)
+        flushes the queue: deliberate commands (/stop, /new) should not
+        immediately re-trigger or redirect work the user asked to hold.
+        Runs outside get_events, so starting a new request is safe there.
+        """
+        if not self.queued_messages or self.agent_streaming:
+            return
+        text = self.queued_messages.pop(0)
+        self.print_user_message(text)
+        self._persist_message("user", text)
+        self.start_ai_request(text)
+        self._register_ai_socket()
 
     def _register_ai_socket(self):
         """Register the AI socket with the io object for event handling."""
@@ -1009,6 +1131,13 @@ class Superhermes:
 
         self.draw_header()
         self.term.enter()          # raw keyboard input mode
+        if self._prev_ctx_note:
+            # Hermes-style continuity: this launch seeded context from the
+            # previous session (0 head + 16 tail) — say so, once.
+            self.box.print_text_box(
+                LineKind.PROCESS,
+                f"continuing from previous session "
+                f"({len(self._prev_ctx_note)} messages carried over)")
         self.draw_status("ready")
         self._render_composer()
         self.editor.focus()
@@ -1078,6 +1207,12 @@ class Superhermes:
                         if self.pending_tool_round:
                             self.pending_tool_round = False
                             self._start_tool_round()
+                        else:
+                            # Turn fully idle (no tools pending): continue with
+                            # the next queued message, if any. Runs here — after
+                            # the finished socket is closed above — never inside
+                            # get_events, or run() would close the new socket.
+                            self._flush_queued_message()
 
                     elif event_type == "CLOSED" and fd_id in self.tool_workers:
                         # A tool worker's pipe hit EOF (it exited); finalize it.
@@ -1088,6 +1223,13 @@ class Superhermes:
         except KeyboardInterrupt:
             pass
         finally:
+            # End this session's row in state.db (hermes' "cli_close"
+            # convention; a /new-reset already-ended session is untouched).
+            if self.session_db:
+                try:
+                    self.session_db.end_session(self.session_id, "cli_close")
+                except Exception:
+                    pass
             # Never leave in-flight tool workers orphaned when we exit.
             self._cleanup_tool_workers(include_owners=True)
             if self.ai_sock:
