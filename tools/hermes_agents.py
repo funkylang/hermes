@@ -38,6 +38,8 @@ _TIER_PATHS = {
 _SHARED_SKILLS = Path("/home/agents/skills")
 _SHARED_WORKSPACE = Path("/home/agents/workspace")
 _SHARED_SCRIPTS = Path("/home/agents/scripts")
+_SHARED_RULES = Path("/home/agents/rules")
+_SHARED_SOUL = Path("/home/agents/soul")
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 
@@ -707,6 +709,35 @@ def cmd_agents_add(args) -> int:
         else:
             actions.append(f"NOTE: shared skills dir {_SHARED_SKILLS} not found — skipped")
 
+    # 4.5 Remaining family-convention symlinks — add() historically created only
+    #     the skills link, so every agent needed these by hand (they are part of
+    #     a healthy agent's layout; the workspace/scripts constants above existed
+    #     for exactly this and were never wired up):
+    #       ~/workspace  -> /home/agents/workspace   (shared project tree)
+    #       ~/scripts    -> /home/agents/scripts     (shared tooling)
+    #       ~/.hermes/rules -> /home/agents/rules    (PROMPT-CRITICAL:
+    #           prompt_provenance.rules_block() resolves <HERMES_HOME>/rules with
+    #           NO absolute-path fallback — without it the agent silently prompts
+    #           without the shared standing rules)
+    #       ~/.hermes/soul  -> /home/agents/soul     (PROMPT-CRITICAL:
+    #           prompt_provenance.shared_soul_block() resolves the <HERMES_HOME>/soul
+    #           symlink; absent -> the family soul block silently vanishes)
+    hermes_home.mkdir(parents=True, exist_ok=True)
+    shared_links = [
+        (Path(f"/home/{name}") / "workspace", _SHARED_WORKSPACE),
+        (Path(f"/home/{name}") / "scripts", _SHARED_SCRIPTS),
+        (hermes_home / "rules", _SHARED_RULES),
+        (hermes_home / "soul", _SHARED_SOUL),
+    ]
+    for link, target in shared_links:
+        if link.is_symlink() or link.exists():
+            continue
+        if target.exists():
+            link.symlink_to(target)
+            actions.append(f"symlinked {link.name} → {target}")
+        else:
+            actions.append(f"NOTE: shared target {target} not found — skipped {link}")
+
     # 5. Tree link inside HERMES_HOME (matches athena's proven layout).
     tree_link = hermes_home / "hermes-agent"
     if not tree_link.exists() and not tree_link.is_symlink():
@@ -932,7 +963,8 @@ def main(argv=None) -> int:
       Creates: user in group 'agents' (intentionally NOT a sudoer), launcher,
       seeded config.yaml with the name field set and a unique per-agent
       prompt_cache_key UUID (llama-server prompt-cache slot routing), shared
-      skills symlink — then verifies by running `hermes --version` as the new user.
+      symlinks (skills, rules, soul, workspace, scripts) — then verifies by
+      running `hermes --version` as the new user.
 
   start NAME
       Launch an agent's hermes in the CURRENT terminal. Typed from your SSH
