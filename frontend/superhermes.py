@@ -119,6 +119,16 @@ class Superhermes:
         api_key = model_cfg.get("api_key") or ""
         key_env = model_cfg.get("key_env") or ""
         self.api_key = api_key or os.environ.get(key_env, "")
+        # Per-agent prompt-cache wire identity (config model.prompt_cache_key,
+        # a stored UUID — same contract the fork's CLI sends; see
+        # concepts/prompt-cache-key.txt). Sent VERBATIM on every main request
+        # when present; absent/empty/non-string -> no key sent. Session end
+        # (/quit, Ctrl-C, /new) deletes the server-side cache for this key.
+        _pck = model_cfg.get("prompt_cache_key")
+        _pck_val = _pck.strip() if isinstance(_pck, str) else ""
+        self.prompt_cache_key = _pck_val
+        # Did any request this session carry the key? (delete only when yes)
+        self._cache_key_used = False
 
         # Box renderer for conversation output (hermes-style layout).
         self.box = BoxPrinter(self.output_win, agent_name=self._resolve_agent_name(cfg))
@@ -892,6 +902,7 @@ class Superhermes:
         kwargs = pb.build_api_kwargs(
             "chat_completions", self.model, messages,
             tools=self.tools, base_url=self.base_url,
+            prompt_cache_key=self.prompt_cache_key,
         )
         kwargs["stream"] = True
         body = json.dumps(kwargs).encode("utf-8")
@@ -1024,11 +1035,78 @@ class Superhermes:
                     self.session_db, fresh))
         except Exception:
             fresh, prev_ctx = "superhermes-session", []
+        # Session end: free the server-side cache for the key this
+        # session used (no-op when no key was configured/sent). Runs
+        # before the reset banner so its honest result is visible.
+        self._delete_prompt_cache()
         self.session_id = fresh
         self.messages = prev_ctx
         self.box.print_text_box(LineKind.INPUT, "/new — conversation reset")
 
     # ── AI backend ───────────────────────────────────────────────────────
+
+    def _note_cache_key_sent(self, kwargs):
+        """Shared send-site note: this request carried the agent's key.
+
+        record_prompt_capture() is the ONE funnel both request builders
+        (start_ai_request, _continue_with_tool_results) pass through, so
+        noting it here covers every send. Session end (/quit, Ctrl-C,
+        /new//reset) deletes the server-side cache only when a key was
+        actually used.
+        """
+        if kwargs.get("prompt_cache_key"):
+            self._cache_key_used = True
+
+    def _delete_prompt_cache(self):
+        """Delete this agent's server-side prompt cache at session end.
+
+        POSTs to the fork's cache-delete endpoint (Athena's llama.cpp
+        extension; concepts/cache-delete-endpoint.txt): root-level
+        /cache/delete?key=<key>, outside /v1/. Only fires when a request
+        this session actually carried the key (_note_cache_key_sent).
+
+        Fail-open by design: a server without the endpoint yet answers
+        404 (the running rocky2 build predates it), unreachable/timeout
+        errors are possible — all are reported honestly in an INFO box
+        and never block exit or reset. Blocking call with a short
+        timeout: session end is a natural stall point (the TUI is going
+        away or resetting); /new freezes at most `timeout` seconds.
+        """
+        if not self.prompt_cache_key or not self._cache_key_used:
+            return
+        import urllib.error
+        import urllib.parse
+        import urllib.request
+        # Same addressing as the chat endpoint: keep any base_url path
+        # prefix (reverse-proxy case) and append the root-level route
+        # (Athena registers /cache/delete next to /status, outside /v1/).
+        parsed = urlparse(self.base_url)
+        prefix = parsed.path.rstrip("/") if parsed.path else ""
+        url = (f"{parsed.scheme}://{parsed.netloc}{prefix}/cache/delete?key="
+               + urllib.parse.quote(self.prompt_cache_key))
+        try:
+            req = urllib.request.Request(url, data=b"", method="POST")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                body = resp.read().decode("utf-8", "replace").strip()
+                self.box.print_text_box(
+                    LineKind.INFO,
+                    f"prompt cache deleted (HTTP {resp.status}): "
+                    f"{body[:300]}")
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", "replace").strip()[:200]
+            except Exception:
+                pass
+            self.box.print_text_box(
+                LineKind.INFO,
+                f"prompt cache delete answered HTTP {exc.code} — the "
+                f"server may not have the /cache/delete endpoint yet. "
+                f"{detail}")
+        except Exception as exc:
+            self.box.print_text_box(
+                LineKind.INFO,
+                f"prompt cache delete failed (ignored): {exc}")
 
     def record_prompt_capture(self, kwargs, body):
         """Feed the /pi wire-capture stores with this request's exact bytes.
@@ -1055,6 +1133,9 @@ class Superhermes:
             # already sent (no live tail) or appended after the send (a real
             # unsent tail) — see _show_prompt_info.
             self._captured_msg_count = max(0, len(parts) - 1)
+            # Shared: remember this request carried the agent's key so
+            # session end knows a server-side cache exists to delete.
+            self._note_cache_key_sent(kwargs)
             adapter = self._prompt_builder.agent_adapter
             rec = get_or_create_manifest(adapter).record_send(adapter)
             if rec is None:
@@ -1082,6 +1163,7 @@ class Superhermes:
         kwargs = pb.build_api_kwargs(
             "chat_completions", self.model, messages,
             tools=self.tools, base_url=self.base_url,
+            prompt_cache_key=self.prompt_cache_key,
         )
         # Frontend requirement: we render streamed tokens (print_wrapped), so
         # always request SSE. The upstream transport doesn't take stream as a
@@ -1494,6 +1576,7 @@ class Superhermes:
         kwargs = pb.build_api_kwargs(
             "chat_completions", self.model, messages,
             tools=self.tools, base_url=self.base_url,
+            prompt_cache_key=self.prompt_cache_key,
         )
         kwargs["stream"] = True
         body = json.dumps(kwargs).encode("utf-8")
@@ -1679,6 +1762,10 @@ class Superhermes:
                     self.session_db.end_session(self.session_id, "cli_close")
                 except Exception:
                     pass
+            # Session end: free the server-side prompt cache for this
+            # agent's key (no-op when none was configured/sent; honest
+            # INFO report on 404/failure — never blocks exit).
+            self._delete_prompt_cache()
             # Never leave in-flight tool workers orphaned when we exit.
             self._cleanup_tool_workers(include_owners=True)
             if self.ai_sock:

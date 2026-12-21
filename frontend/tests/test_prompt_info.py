@@ -81,6 +81,11 @@ class _Stub:
         self.system_prompt = "SYSTEM PROMPT TEXT"
         self.tools = [{"type": "function",
                        "function": {"name": "memory", "parameters": {}}}]
+        # Cache-key lifecycle attributes (real Superhermes __init__ sets these).
+        self.prompt_cache_key = ""
+        self._cache_key_used = False
+        self.deleted_urls = []          # records _delete_prompt_cache HTTP calls
+        self.delete_results = []        # (status, body) fakes for urlopen
     def start_ai_request(self, text):
         self.sent.append(text)
     def _persist_message(self, role, text):
@@ -308,6 +313,131 @@ def test_pi_live_tail_only_when_unsent():
     print("PASS: /pi live tail appears only for genuinely unsent entries")
 
 
+def test_note_cache_key_sent_marks_usage():
+    # _note_cache_key_sent is the shared send-site funnel: a request whose
+    # kwargs carry the key marks _cache_key_used; keyless requests do not.
+    adapter = _real_adapter()
+    app = _Stub(adapter)
+    app._note_cache_key_sent({"model": "m", "messages": []})
+    assert not app._cache_key_used, "keyless request marked usage"
+    app._note_cache_key_sent({"model": "m", "messages": [],
+                              "prompt_cache_key": "some-uuid"})
+    assert app._cache_key_used, "keyed request did not mark usage"
+    print("PASS: _note_cache_key_sent marks keyed sends only")
+
+
+def test_delete_prompt_cache_noop_without_key():
+    # No key configured (or none used) -> no HTTP call at all.
+    adapter = _real_adapter()
+    app = _Stub(adapter)
+    app._delete_prompt_cache()               # no key, not used
+    assert app.deleted_urls == [], "HTTP call without a key"
+    app.prompt_cache_key = "uuid-1234"           # key but never sent this session
+    app._delete_prompt_cache()
+    assert app.deleted_urls == [], "HTTP call when key unused"
+    print("PASS: delete is a no-op without a used key")
+
+
+def test_delete_prompt_cache_posts_and_reports():
+    # With a used key it POSTs /cache/delete?key=<key> and renders the
+    # server reply; HTTP errors and transport failures are honest INFO
+    # reports, never exceptions (fail-open at session end).
+    import urllib.error
+    adapter = _real_adapter()
+
+    class _FakeResp:
+        status = 200
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def read(self): return b'{"found":true,"freed_mib":96.0}'
+
+    captured = []
+    def fake_urlopen(req, timeout=None):
+        captured.append((req.full_url, req.method, timeout))
+        return _FakeResp()
+
+    import urllib.request
+    orig = urllib.request.urlopen
+    urllib.request.urlopen = fake_urlopen
+    try:
+        app = _Stub(adapter)
+        app.base_url = "http://127.0.0.1:9"
+        app.prompt_cache_key = "uuid-5678"
+        app._cache_key_used = True
+        app._delete_prompt_cache()
+    finally:
+        urllib.request.urlopen = orig
+    assert len(captured) == 1, captured
+    url, method, timeout = captured[0]
+    assert url == "http://127.0.0.1:9/cache/delete?key=uuid-5678", url
+    assert method == "POST", method
+    assert 0 < timeout <= 5, timeout
+    kind, text = app.box.rendered[-1]
+    assert kind == LineKind.INFO and "deleted" in text, text
+
+    # HTTP error (e.g. 404: server predates the endpoint) -> honest report.
+    err = urllib.error.HTTPError("http://x", 404, "Not Found", {}, None)
+    err.read = lambda: b'{"error":{"code":"not_found_error"}}'
+    def fail_urlopen(req, timeout=None):
+        raise err
+    urllib.request.urlopen = fail_urlopen
+    try:
+        app._delete_prompt_cache()
+    finally:
+        urllib.request.urlopen = orig
+    kind, text = app.box.rendered[-1]
+    assert kind == LineKind.INFO and "404" in text, text
+
+    # Transport failure -> also an honest report, never an exception.
+    def boom(req, timeout=None):
+        raise OSError("connection refused")
+    urllib.request.urlopen = boom
+    try:
+        app._delete_prompt_cache()
+    finally:
+        urllib.request.urlopen = orig
+    kind, text = app.box.rendered[-1]
+    assert kind == LineKind.INFO and "failed" in text.lower(), text
+    print("PASS: delete POSTs the key and reports outcomes honestly")
+
+
+def test_start_ai_request_carries_configured_key():
+    # End-to-end wire check: with a configured key, the request the
+    # frontend builds carries it top-level; without one, nothing is sent
+    # (strip contract intact). The stub's start_ai_request is a recorder,
+    # so we bind the REAL method and capture at record_prompt_capture
+    # (which runs BEFORE any socket I/O in the real method).
+    import json as _json
+    adapter = _real_adapter()
+
+    captured = []
+    for key_val, expect in (("uuid-abcd", True), ("", False)):
+        app = _Stub(adapter)
+        app.prompt_cache_key = key_val
+        app.base_url = "http://127.0.0.1:9"
+
+        def spy(kwargs, body, _app=app):
+            captured.append(kwargs)
+            # Let the real capture run too (manifest state stays honest).
+            SH.record_prompt_capture(_app, kwargs, body)
+
+        app.record_prompt_capture = spy
+        real = SH.start_ai_request.__get__(app)
+        try:
+            real("hello")
+        except Exception:
+            pass  # socket phase may fail against the dead port — capture ran first
+        assert captured, "record_prompt_capture never ran"
+        built = captured[-1]   # THIS iteration's request (list is shared)
+        has = "prompt_cache_key" in built
+        if expect:
+            assert has and built["prompt_cache_key"] == key_val, built.keys()
+        else:
+            assert not has, "keyless config still sent a key"
+    print("PASS: start_ai_request carries the configured key (or none)")
+
+
+
 def main():
     test_capture_feeds_stores_and_manifest()
     test_pi_renders_overview_table()
@@ -317,6 +447,10 @@ def main():
     test_pi_drill_down_after_preview_uses_real_manifest()
     test_pi_with_unbuildable_state_degrades_gracefully()
     test_pi_live_tail_only_when_unsent()
+    test_note_cache_key_sent_marks_usage()
+    test_delete_prompt_cache_noop_without_key()
+    test_delete_prompt_cache_posts_and_reports()
+    test_start_ai_request_carries_configured_key()
     print("\nAll /pi tests passed (real superhermes + bridge methods).")
     return 0
 

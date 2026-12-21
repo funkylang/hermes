@@ -225,13 +225,20 @@ def build_api_kwargs(
     model: str,
     messages: list[dict],
     tools: list[dict] | None = None,
+    prompt_cache_key: str | None = None,
     **params,
 ) -> dict:
     """Convert canonical OpenAI-style messages into protocol-native kwargs.
 
     Returns a plain JSON-serializable dict ready to be POSTed by the
     frontend's own HTTP layer. No I/O, no SDK clients created.
-    Any prompt_cache_key added upstream is stripped.
+
+    prompt_cache_key: the agent's stored per-agent wire identity (config
+    ``model.prompt_cache_key``, UUID v4 — see concepts/prompt-cache-key.txt).
+    When a non-empty string is given it is set TOP-LEVEL on the body verbatim
+    (the forked llama-server reads it for keyed slot routing); it wins over
+    anything upstream auto-added. Without it, any prompt_cache_key added
+    upstream is stripped (arbitrary servers may reject unknown fields).
     """
     from agent.transports import get_transport
 
@@ -240,6 +247,8 @@ def build_api_kwargs(
         raise ValueError(f"no upstream transport registered for api_mode={api_mode!r}")
     kwargs = transport.build_kwargs(model=model, messages=messages, tools=tools, **params)
     _strip_prompt_cache_key(kwargs)
+    if isinstance(prompt_cache_key, str) and prompt_cache_key.strip():
+        kwargs["prompt_cache_key"] = prompt_cache_key.strip()
     return kwargs
 
 

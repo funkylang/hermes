@@ -235,6 +235,26 @@ def test_no_prompt_cache_key_leaks() -> None:
             )
 
 
+def test_explicit_prompt_cache_key_is_sent_verbatim() -> None:
+    """The per-agent identity key (config model.prompt_cache_key, UUID — see
+    concepts/prompt-cache-key.txt) IS sent top-level verbatim when the
+    caller supplies it; the strip only removes UPSTREAM's auto-added key.
+    Also verifies a whitespace-only key is treated as absent."""
+    key = "6f1e2c4a-9b3d-4e5f-a1c2-d8e7f0b9a123"
+    kw = pb.build_api_kwargs(
+        "chat_completions", "gpt-4o", [{"role": "user", "content": "hi"}],
+        base_url="https://api.openai.com/v1",
+        prompt_cache_key=key,
+    )
+    assert kw.get("prompt_cache_key") == key, (
+        f"explicit key missing or wrong: {kw.get(chr(39)+chr(112)+chr(114)+chr(111)+chr(109)+chr(112)+chr(116)+chr(95)+chr(99)+chr(97)+chr(99)+chr(104)+chr(101)+chr(95)+chr(107)+chr(101)+chr(121)+chr(39))!r}"
+    )
+    # Whitespace-only -> treated as absent (contract: non-empty string).
+    kw2 = pb.build_api_kwargs(
+        "chat_completions", "gpt-4o", [{"role": "user", "content": "hi"}],
+        prompt_cache_key="   ",
+    )
+    assert "prompt_cache_key" not in kw2, "whitespace-only key must not be sent"
 # ── runner ───────────────────────────────────────────────────────────────
 
 def main() -> int:
