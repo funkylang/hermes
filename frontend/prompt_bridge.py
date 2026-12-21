@@ -193,6 +193,16 @@ class SessionPromptBuilder:
     def system_prompt(self) -> str:
         return self._system_prompt
 
+    @property
+    def agent_adapter(self):
+        """The strict agent-like stub that drove build_system_prompt.
+
+        It carries the prompt-manifest observability state (``_pm_system_nodes``
+        from the build, ``_prompt_manifest`` on first use) — /pi reads it from
+        here instead of re-deriving anything.
+        """
+        return self._adapter
+
 
 # ── Wire-format conversion ───────────────────────────────────────────────
 

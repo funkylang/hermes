@@ -34,6 +34,16 @@ class LineKind(Enum):
     RESPONSE = auto()     # Final agent response
     ERROR = auto()        # Errors and server failures
     PROCESS = auto()      # Background process notifications (owner workers)
+    DIRECTOR = auto()     # Director operational events (reset directives,
+                          #   mental-state alerts, AFK notices, doc pointers).
+                          #   Never faked as INPUT/RESPONSE — keeps the stream
+                          #   honest about who said what (design §2/Q1, C3).
+    DIAGNOSTICS = auto()  # Director hook diagnostics (its stderr channel),
+                          #   rendered under a "Diagnostics" header like the
+                          #   CLI's input_hook diagnostics box. Never input.
+    INFO = auto()         # Informational output requested by the user (e.g.
+                          #   /pi prompt provenance) — mirrors core's INFO kind
+                          #   (dark on cyan), never faked as model RESPONSE.
 
 
 @dataclass(frozen=True)
@@ -56,6 +66,9 @@ kind_infos = [
     KindInfo("Agent", "─", "DCA000", "1C1A14", 0),                # RESPONSE (label replaced by agent name)
     KindInfo("Error", "┄", "FF5252", "2A1515", 0),                # ERROR (hermes Failure styling)
     KindInfo("Process", "┆", "8AB4F8", "16222E", 0),              # PROCESS (bg-process events)
+    KindInfo("Director", "═", "C792EA", "2A1D3A", 0),             # DIRECTOR (Director operational events)
+    KindInfo("Diagnostics", "┅", "9C8A6E", "241F17", 0),          # DIAGNOSTICS (mirrors hermes core)
+    KindInfo("Info", "─", "1A2530", "22D3EE", 0),                 # INFO (mirrors hermes core: dark on cyan)
 ]
 
 

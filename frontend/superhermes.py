@@ -47,9 +47,39 @@ from hermes_state_ids import new_session_id           # noqa: E402
 from box_display import BoxPrinter, LineKind, hex_to_rgb  # noqa: E402
 from box_display import kind_infos                        # noqa: E402
 import tool_worker                                       # noqa: E402
+import director_hook                                     # noqa: E402  (Director spawn primitive)
+# Tagged memory system (Sisyphus test agent only).
+os.environ["HERMES_USE_TAGGED_MEMORY"] = "1"
+from new_memory_tool import NewMemoryTool, MemoryConfig   # noqa: E402
 
 # Maximum rows the composer band may grow to (it is anchored at its bottom).
 EDIT_MAX_ROWS = 6
+
+# Commands this frontend handles. Unknown "/..." submits are guarded below —
+# they must never fall through to the model as prose (mirrors the CLI's
+# unknown-command behaviour: say nothing was sent, suggest a near-miss).
+SUPPORTED_COMMANDS = ("/quit", "/stop", "/new", "/reset", "/help", "/pi")
+
+
+def looks_like_slash_command(text):
+    """Mirror of cli.py's _looks_like_slash_command (importing the REPL
+    module would drag prompt_toolkit in): ``/help`` yes, ``/Users/x/f.md``
+    no — a command's first word has no further ``/``."""
+    if not text or not text.startswith("/"):
+        return False
+    return "/" not in text.split()[0][1:]
+
+
+def unknown_command_text(typed):
+    """(lead, pointer) lines for an unhandled slash token, CLI-style:
+    "Unknown command X — nothing was sent." plus a fuzzy did-you-mean and
+    the /help pointer (difflib cutoff 0.6, like cli_unknown_command.py)."""
+    import difflib
+    base = typed.split()[0] if typed.split() else typed
+    close = difflib.get_close_matches(base, list(SUPPORTED_COMMANDS), n=1, cutoff=0.6)
+    hint = f" Did you mean {close[0]}?" if close else ""
+    return (f"Unknown command {base} — nothing was sent.{hint}\n"
+            "Type /help for the full list.")
 
 
 class Superhermes:
@@ -123,10 +153,50 @@ class Superhermes:
             config=cfg,
             session_id=self.session_id,
             valid_tool_names={"memory"},
+            include_memory=False,  # We'll add our tagged memory blocks manually
         )
-        self.system_prompt = pb.SessionPromptBuilder(ctx).system_prompt
+        
+        # Get the base system prompt without core memory blocks. The builder is
+        # kept: its adapter carries the prompt-manifest observability state
+        # that /pi reads (components recorded at build time).
+        self._prompt_builder = pb.SessionPromptBuilder(ctx)
+        base_prompt = self._prompt_builder.system_prompt
+        
+        # ── Tagged memory system (Sisyphus only) ──────────────────────
+        # Create the new memory tool instance and add its tagged blocks to prompt.
+        memory_config = MemoryConfig(
+            base_dir=os.path.expanduser("~/.hermes/memories"),
+            file_limits={
+                "MEMORY.md": 8000,
+                "USER.md": 4000,
+                "RULES.md": 6000,
+                "HISTORY.md": 1000000,
+            },
+            history_injection_bytes=8192,
+            entry_soft_limit=512,
+            entry_hard_limit=1024,
+        )
+        self.memory_tool = NewMemoryTool(config=memory_config)
+        
+        # Build the final system prompt with tagged memory blocks.
+        memory_blocks = self.memory_tool.generate_prompt_blocks()
+        if memory_blocks:
+            memory_section_parts = []
+            for block_text, label in memory_blocks:
+                memory_section_parts.append(f"{block_text}\n\n(Source: {label})")
+            memory_section = "\n\n".join(memory_section_parts)
+            self.system_prompt = base_prompt + "\n\n" + memory_section
+        else:
+            self.system_prompt = base_prompt
+        
         # Tool schemas for the model API (hermes' exact interface, unchanged).
         self.tools = model_tools.get_tool_definitions()
+        
+        # Replace the memory tool schema with our new tagged version.
+        self.tools = [
+            self.memory_tool.get_tool_schema() if t["function"]["name"] == "memory" else t
+            for t in self.tools
+        ]
 
         # Conversation history: user / assistant / tool messages only. The
         # system prompt is prepended at request time, never stored here.
@@ -146,7 +216,7 @@ class Superhermes:
         self.pending_tool_round = False  # set inside get_events; forked in run()
         # Messages submitted while a turn is in flight: processed FIFO after the
         # turn fully completes (no tools pending), like the hermes CLI's queue.
-        self.queued_messages = []    # submitted text waiting for an idle turn
+        self.queued_messages = []    # (text, from_director) pairs awaiting an idle turn
 
         # AI socket state (one request at a time)
         self.ai_sock = None
@@ -158,6 +228,24 @@ class Superhermes:
         self._http_error = False       # set by _extract_body on a 4xx/5xx answer
         self.ai_is_chunked = False    # Transfer-Encoding: chunked?
         self.ai_content_length = None # Content-Length, or None
+
+        # ── Director hook (spawned per generation completion) ──────────
+        # director-v1 path comes from config input_hook.script (same file
+        # the CLI uses). Spawn is DEFERRED: _finish_agent_stream runs inside
+        # get_events() where fd registration would be lost, so it only flags;
+        # run()'s AI_DONE handler does the actual fork once state is synced.
+        ih_cfg = cfg.get("input_hook") if isinstance(cfg, dict) else None
+        self.director_script = (
+            os.path.expanduser(str(ih_cfg.get("script", "")))
+            if isinstance(ih_cfg, dict) and ih_cfg.get("script") else ""
+        )
+        self.pending_director_hook = None  # payload set in _finish_agent_stream
+        # One record per spawn, keyed by hook id; each spawn owns TWO fds
+        # (stdout = auto-reply channel, stderr = diagnostics channel), both
+        # registered under role-tagged fd_ids in director_fd_roles.
+        self.director_hooks = {}           # hook_id -> {pid, out, err, *_done}
+        self.director_fd_roles = {}        # fd_id -> (hook_id, "out"|"err")
+        self._director_seq = 0             # monotonic hook-id counter
 
     # ── Rendering ────────────────────────────────────────────────────────
 
@@ -312,6 +400,12 @@ class Superhermes:
 
     def _finish_agent_stream(self):
         """End the streaming response, flushing any remaining wrapped text."""
+        # Snapshot this generation's payload for the Director hook BEFORE the
+        # buffer is cleared below (history append) or consumed by the tool loop.
+        # Runs inside get_events(), so we only capture + flag here; the actual
+        # fork happens in run()'s AI_DONE handler once state is synced.
+        self._capture_director_payload()
+
         # Flush a trailing partial SSE line before finishing (the server does not
         # always terminate the last SSE event with a newline).
         if self.ai_sse_line_buf.strip():
@@ -336,6 +430,32 @@ class Superhermes:
             # run()'s AI_DONE handler has closed the finished socket. Flushing
             # now would hand run() the WRONG socket to close (it would kill the
             # brand-new request just started instead of the one that finished).
+
+    def _capture_director_payload(self):
+        """Snapshot the just-finished generation for the Director hook.
+
+        Builds director-v1's 3-argument contract: reasoning, content, and a
+        key=value metadata_block (session_id + total_messages + finish_reason;
+        context_used is not tracked by superhermes yet, so the Director's
+        threshold rules stay inert until that lands — it degrades gracefully).
+        Sets self.pending_director_hook; run()'s AI_DONE handler does the fork.
+        """
+        if not self.director_script:
+            return  # no Director configured — nothing to do
+        content = self._assistant_buffer          # response text this generation
+        reasoning = getattr(self, "_reasoning_buffer", "") or ""  # not tracked yet -> ""
+        finish_reason = "tool_calls" if self._tool_calls_buf else "stop"
+        meta = {
+            "session_id": self.session_id,
+            "total_messages": str(len(self.messages)),
+            "finish_reason": finish_reason,
+        }
+        metadata_block = "\n".join(f"{k}={v}" for k, v in meta.items())
+        self.pending_director_hook = {
+            "reasoning": reasoning,
+            "content": content,
+            "metadata_block": metadata_block,
+        }
 
     def _append_assistant_history(self):
         """Store this response's text so later turns have full context.
@@ -380,6 +500,9 @@ class Superhermes:
         P2 routing: a process_manage call whose session_id is held by a live
         owner worker is sent over that worker's command pipe instead of forking
         — only the owner's registry copy knows the background process.
+        
+        Memory calls are handled directly through our new tagged memory system,
+        not forked to workers (Sisyphus test agent only).
         """
         self.round_tool_calls = list(self._tool_calls_buf)
         self._tool_calls_buf = []  # consumed for this round
@@ -394,6 +517,12 @@ class Superhermes:
                 args = {"__raw_arguments__": raw_args}  # defensive
 
             self.print_tool_call(name, args)
+
+            # Memory tool: handle directly via our tagged system (Sisyphus only)
+            if name == "memory":
+                result = self.memory_tool.handle_call(args)
+                self._deliver_tool_result(tc, result)
+                continue
 
             if name == "process_manage" and args.get("session_id"):
                 owner_fd = self.owner_workers.get(str(args["session_id"]))
@@ -432,6 +561,117 @@ class Superhermes:
                 {"error": f"owner worker gone: {exc}"}))
             return
         worker["pending_cmds"][seq] = tc
+
+    # ── Director hook (spawned per generation completion) ───────────────
+
+    def _maybe_spawn_director(self):
+        """Fork the Director script for the just-finished generation.
+
+        Called from run()'s AI_DONE handler — AFTER get_events() returned and
+        state is synced, so registering fds on self.io_obj here is safe (the
+        same reason tool workers defer their fork to this point). Non-blocking:
+        spawn_director_script returns immediately; output arrives later as READ
+        events on the registered fd, drained by _director_read_handler.
+
+        Fail-open: any spawn error is swallowed — a broken Director must never
+        wedge the TUI (the whole point of "select can handle this").
+        """
+        payload = self.pending_director_hook
+        self.pending_director_hook = None
+        if not payload or not self.director_script:
+            return
+        try:
+            pid, out_fd, err_fd = director_hook.spawn_director_script(
+                self.director_script,
+                [self.director_script, payload["reasoning"],
+                 payload["content"], payload["metadata_block"]],
+            )
+        except OSError:
+            return  # fail-open: never break the turn on a Director error
+        hook_id = f"dir{self._director_seq}"
+        self._director_seq += 1
+        rec = {"pid": pid, "out": b"", "err": b"",
+               "out_done": False, "err_done": False}
+        self.director_hooks[hook_id] = rec
+        io_obj = self.io_obj
+        for role, fd in (("out", out_fd), ("err", err_fd)):
+            fd_id = f"{hook_id}-{role}"
+            io_obj.fds[fd_id] = fd
+            io_obj.read_jobs.append((fd_id, self._director_read_handler))
+            self.director_fd_roles[fd_id] = (hook_id, role)
+
+    def _director_read_handler(self, io_obj, fd_id, data):
+        """io_object read handler: accumulate Director bytes per channel.
+
+        stdout accumulates into rec["out"] (the auto-reply channel), stderr
+        into rec["err"] (diagnostics). Returns no events — output is acted on
+        once both pipes hit EOF, so a directive lands as one complete action
+        rather than fragmenting mid-stream.
+        """
+        role_info = self.director_fd_roles.get(fd_id)
+        if role_info is None or not data:
+            return None
+        hook_id, role = role_info
+        rec = self.director_hooks.get(hook_id)
+        if rec is not None:
+            rec[role] += data
+        return None
+
+    def _on_director_fd_closed(self, io_obj, fd_id):
+        """One Director pipe hit EOF (the child exited): deregister it.
+
+        When BOTH channels are closed the spawn finalizes: reap, render
+        diagnostics under their "Diagnostics" header, and apply the
+        input_hook decision logic to stdout (exit 0 + non-empty -> the text
+        is treated exactly like user input).
+        """
+        role_info = self.director_fd_roles.pop(fd_id, None)
+        if role_info is None:
+            return
+        hook_id, role = role_info
+        # Deregister the fd so select() stops watching it.
+        try:
+            fd_num = io_obj.fds.pop(fd_id, None)
+            io_obj.read_jobs = [r for r in io_obj.read_jobs if r[0] != fd_id]
+            if fd_num is not None:
+                os.close(fd_num)
+        except OSError:
+            pass
+        rec = self.director_hooks.get(hook_id)
+        if rec is None:
+            return
+        rec[f"{role}_done"] = True
+        if rec["out_done"] and rec["err_done"]:
+            self._finalize_director(hook_id, rec)
+
+    def _finalize_director(self, hook_id, rec):
+        """Both Director pipes closed: reap + diagnostics + decision logic.
+
+        The CLI input_hook contract (hermes_cli/input_hook.py), applied here:
+          - stderr (diagnostics) renders under a "Diagnostics" header, if any;
+          - exit 0 AND stdout non-empty -> the stdout text IS the next user
+            input: route it through on_submit(director_injected=True), which
+            parses slash commands (/quit, /stop, /new, /reset), queues while
+            a turn is in flight, and otherwise persists and sends it — while
+            RENDERING it under the Director label (it is not the human
+            speaking);
+          - any other exit or empty stdout -> nothing happens; the human
+            stays in control.
+        Fail-open: a rendering/submit error here must never wedge the loop.
+        """
+        self.director_hooks.pop(hook_id, None)
+        status = director_hook.reap(rec["pid"])
+        exit_code = (os.WEXITSTATUS(status)
+                     if os.WIFEXITED(status) else -1)
+        err_text = rec["err"].decode("utf-8", "replace").strip()
+        out_text = rec["out"].decode("utf-8", "replace").strip()
+        try:
+            if err_text:
+                self.box.print_text_box(LineKind.DIAGNOSTICS, err_text)
+            if exit_code == 0 and out_text:
+                self.on_submit(out_text, director_injected=True)
+        except Exception:
+            pass   # fail-open: never break the TUI on a Director-handling error
 
     def _deliver_tool_result(self, tc, result):
         """Record one tool result, render it, finalize the round if complete."""
@@ -651,6 +891,7 @@ class Superhermes:
         )
         kwargs["stream"] = True
         body = json.dumps(kwargs).encode("utf-8")
+        self.record_prompt_capture(kwargs, body)
 
         lines = [
             f"POST {path} HTTP/1.1",
@@ -785,6 +1026,28 @@ class Superhermes:
 
     # ── AI backend ───────────────────────────────────────────────────────
 
+    def record_prompt_capture(self, kwargs, body):
+        """Feed the /pi wire-capture stores with this request's exact bytes.
+
+        The CLI fills these through an httpx request hook on the agent client;
+        the frontend owns its socket path, so it calls the same in-memory
+        stores directly: per-message raw slices (the slicer that hook uses —
+        wire-exact), the parsed body (tool schemas + server parameters) and
+        the byte length. The send is then snapshotted into the prompt
+        manifest; its system components were attached to the adapter when
+        build_system_prompt ran. Fail-open: observability never breaks a turn."""
+        try:
+            from agent import prompt_capture
+            from agent.prompt_manifest import get_or_create_manifest
+            prompt_capture.set_wire_body(kwargs)
+            prompt_capture.set_message_parts(
+                prompt_capture._collect_message_slices(body))
+            prompt_capture.set_last_prompt_chars(len(body))
+            adapter = self._prompt_builder.agent_adapter
+            get_or_create_manifest(adapter).record_send(adapter)
+        except Exception:
+            pass
+
     def start_ai_request(self, user_text):
         """Create non-blocking socket to AI server, queue request."""
         url = urlparse(self.base_url)
@@ -807,6 +1070,7 @@ class Superhermes:
         # param, so set it on the wire payload directly.
         kwargs["stream"] = True
         body = json.dumps(kwargs).encode("utf-8")
+        self.record_prompt_capture(kwargs, body)
 
         lines = [
             f"POST {path} HTTP/1.1",
@@ -1074,7 +1338,7 @@ class Superhermes:
         self.editor.set_text("")
         return True
 
-    def on_submit(self, text):
+    def on_submit(self, text, director_injected=False):
         if text == "/quit":
             self.exiting = True
             return
@@ -1083,21 +1347,86 @@ class Superhermes:
             self._stop_current()
             return
         # /new: reset the conversation to a fresh session (hermes /reset).
-        if text == "/new":
+        # /reset is accepted as an alias — the Director hook emits CLI-style
+        # commands, and this keeps its output working unchanged.
+        if text in ("/new", "/reset"):
             self._start_new_session()
             return
+        # /help: list what this frontend actually handles (the CLI's full
+        # command suite is not ported to the TUI).
+        if text == "/help":
+            self.box.print_text_box(LineKind.PROCESS, "\n".join([
+                "superhermes commands:",
+                "  /quit   leave the TUI",
+                "  /stop   interrupt the in-flight response / tool round",
+                "  /new    reset to a fresh session (alias: /reset)",
+                "  /pi     what the last request was made of",
+                "  /help   this list",
+                "",
+                "Unknown commands are rejected — nothing is sent to the model.",
+            ]))
+            return
+        # /pi [N]: prompt provenance (the CLI's /pi) — overview table for the
+        # last sent request, or a drill-down into numbered part N.
+        words = text.split()
+        if words and words[0] == "/pi":
+            self._show_prompt_info(words[1] if len(words) > 1 else "")
+            return
+        # Guard rail: an unhandled slash command must never fall through to
+        # the model as prose (it would be answered as chat text) — the CLI's
+        # unknown-command contract applies here instead.
+        if looks_like_slash_command(text):
+            self.box.print_text_box(LineKind.ERROR, unknown_command_text(text))
+            return
         # A turn is in flight: queue instead of dropping — the text would be
-        # silently lost otherwise (and its User box + DB row would lie).
+        # silently lost otherwise (and its User box + DB row would lie). Each
+        # entry carries its origin (text, from_director) so a Director
+        # injection keeps its label when it is flushed later.
         if self.agent_streaming or self.pending_tool_round:
-            self.queued_messages.append(text)
+            self.queued_messages.append((text, director_injected))
             n = len(self.queued_messages)
             self.draw_status(f"queued ({n} waiting)")
             return
-        self.print_user_message(text)
+        # Director-injected text renders under the Director label — it is NOT
+        # the human user speaking (the queue-flush path does the same). The
+        # DB row stays role="user": that is what the model actually receives.
+        if director_injected:
+            self.box.print_text_box(LineKind.DIRECTOR, text)
+        else:
+            self.print_user_message(text)
         self._persist_message("user", text)
         if not self.agent_streaming:
             self.start_ai_request(text)
             self._register_ai_socket()
+
+    def _show_prompt_info(self, arg):
+        """/pi [part] — prompt provenance of the last sent request.
+
+        Same data sources as the CLI's /pi: system components from the prompt
+        manifest (recorded at build time on the adapter), conversation
+        messages / tool schemas / server parameters from the wire capture fed
+        at send time (record_prompt_capture). Token counts stay "-" until
+        usage parsing lands. Bare "/pi" renders the overview table; a number
+        drills into that part's full text — numbers come from the last table,
+        so run /pi first (CLI behaviour)."""
+        try:
+            from agent.prompt_manifest import get_or_create_manifest
+            adapter = self._prompt_builder.agent_adapter
+            manifest = get_or_create_manifest(adapter)
+            if arg.isdigit():
+                found = manifest.get_line(int(arg), display_mode="human")
+                if found is None:
+                    text = ("No prompt info part with that number yet — "
+                            "run /pi first.")
+                else:
+                    header = manifest.get_line_header(int(arg))
+                    text = f"{header or 'part ' + arg}\n\n{found[1]}"
+            else:
+                tail = self.messages[-1] if self.messages else None
+                text = manifest.render(agent=adapter, live_tail=tail)
+        except Exception as exc:
+            text = f"/pi failed: {exc}"
+        self.box.print_text_box(LineKind.INFO, text)
 
     def _flush_queued_message(self):
         """After a turn completes idle, send the next queued message (if any).
@@ -1109,8 +1438,13 @@ class Superhermes:
         """
         if not self.queued_messages or self.agent_streaming:
             return
-        text = self.queued_messages.pop(0)
-        self.print_user_message(text)
+        text, director_injected = self.queued_messages.pop(0)
+        # Keep the origin-based labeling for queued Director injections
+        # (see on_submit): they are rendered under the Director label.
+        if director_injected:
+            self.box.print_text_box(LineKind.DIRECTOR, text)
+        else:
+            self.print_user_message(text)
         self._persist_message("user", text)
         self.start_ai_request(text)
         self._register_ai_socket()
@@ -1214,9 +1548,21 @@ class Superhermes:
                             # get_events, or run() would close the new socket.
                             self._flush_queued_message()
 
+                        # Spawn the Director hook for this generation (deferred
+                        # fork: state is synced here, so fd registration sticks).
+                        # Fires on EVERY generation completion — including tool-
+                        # call generations — per Michael's "spawn a script
+                        # whenever llama-server completes message generation."
+                        self._maybe_spawn_director()
+
                     elif event_type == "CLOSED" and fd_id in self.tool_workers:
                         # A tool worker's pipe hit EOF (it exited); finalize it.
                         self._on_tool_worker_closed(io_obj, fd_id)
+
+                    elif event_type == "CLOSED" and fd_id in self.director_fd_roles:
+                        # One Director pipe hit EOF; when both are closed
+                        # this finalizes (diagnostics + decision logic).
+                        self._on_director_fd_closed(io_obj, fd_id)
 
                 if changed:
                     self._render_composer()
