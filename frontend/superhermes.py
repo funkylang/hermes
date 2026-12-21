@@ -203,6 +203,10 @@ class Superhermes:
         self.messages = list(self._prev_ctx_note or [])
         self._assistant_buffer = ""  # current response text (for history)
         self._tool_calls_buf = []   # current response tool-call fragments
+        # Conversation-message count of the last captured request (set in
+        # record_prompt_capture). /pi compares it against len(self.messages)
+        # to tell an already-sent last entry from a genuinely unsent tail.
+        self._captured_msg_count = 0
 
         # Tool loop state: workers for the in-flight round of tool calls.
         self.tool_workers = {}       # fd_id -> {pid, tc, buffer, envelope}
@@ -1035,18 +1039,32 @@ class Superhermes:
         wire-exact), the parsed body (tool schemas + server parameters) and
         the byte length. The send is then snapshotted into the prompt
         manifest; its system components were attached to the adapter when
-        build_system_prompt ran. Fail-open: observability never breaks a turn."""
+        build_system_prompt ran. Fail-open: observability never breaks a turn,
+        but a failure is REPORTED (the user relies on /pi seeing every real
+        request) — a silent swallow once hid a broken capture path."""
         try:
             from agent import prompt_capture
             from agent.prompt_manifest import get_or_create_manifest
             prompt_capture.set_wire_body(kwargs)
-            prompt_capture.set_message_parts(
-                prompt_capture._collect_message_slices(body))
+            parts = prompt_capture._collect_message_slices(body)
+            prompt_capture.set_message_parts(parts)
             prompt_capture.set_last_prompt_chars(len(body))
+            # Remember how many CONVERSATION messages this request carried
+            # (the captured slices include the leading system slice, so minus
+            # one). /pi uses it to decide whether the last history entry was
+            # already sent (no live tail) or appended after the send (a real
+            # unsent tail) — see _show_prompt_info.
+            self._captured_msg_count = max(0, len(parts) - 1)
             adapter = self._prompt_builder.agent_adapter
-            get_or_create_manifest(adapter).record_send(adapter)
-        except Exception:
-            pass
+            rec = get_or_create_manifest(adapter).record_send(adapter)
+            if rec is None:
+                raise RuntimeError("record_send returned no record")
+        except Exception as exc:
+            try:
+                self.box.print_text_box(
+                    LineKind.ERROR, f"/pi capture failed: {exc}")
+            except Exception:
+                pass  # never let the report itself break the turn
 
     def start_ai_request(self, user_text):
         """Create non-blocking socket to AI server, queue request."""
@@ -1360,7 +1378,8 @@ class Superhermes:
                 "  /quit   leave the TUI",
                 "  /stop   interrupt the in-flight response / tool round",
                 "  /new    reset to a fresh session (alias: /reset)",
-                "  /pi     what the last request was made of",
+                "  /pi     what the last request was made of (before the "
+                "first send: a preview of the next one)",
                 "  /help   this list",
                 "",
                 "Unknown commands are rejected — nothing is sent to the model.",
@@ -1408,7 +1427,14 @@ class Superhermes:
         at send time (record_prompt_capture). Token counts stay "-" until
         usage parsing lands. Bare "/pi" renders the overview table; a number
         drills into that part's full text — numbers come from the last table,
-        so run /pi first (CLI behaviour)."""
+        so run /pi first (CLI behaviour).
+
+        Before the FIRST request there is no record/capture yet (the manifest
+        only fills at send time), so a bare "/pi" falls back to a PREVIEW of
+        the request that WOULD be sent next: system components from the build,
+        current history, tool schemas and server parameters. The preview uses
+        temporary capture stores and is restored afterwards — the global
+        capture must never be clobbered (a request may be in flight)."""
         try:
             from agent.prompt_manifest import get_or_create_manifest
             adapter = self._prompt_builder.agent_adapter
@@ -1421,12 +1447,89 @@ class Superhermes:
                 else:
                     header = manifest.get_line_header(int(arg))
                     text = f"{header or 'part ' + arg}\n\n{found[1]}"
+            elif not getattr(manifest, "_records", None):
+                # Pre-first-request preview (see docstring).
+                text = self._preview_prompt()
             else:
-                tail = self.messages[-1] if self.messages else None
+                # LIVE TAIL rule (superhermes variant of the CLI's): a live
+                # tail is the last history entry ONLY when no request has sent
+                # it yet. superhermes captures its body from self.messages at
+                # send time, so every message present THEN is in the captured
+                # wire body; only entries appended AFTER the send (the assistant
+                # reply, tool results of a finished round) are genuinely unsent.
+                # _captured_msg_count records how many conversation messages the
+                # last request carried — if history has not grown past it, there
+                # is no unsent tail (passing one would double-count it).
+                tail = None
+                if len(self.messages) > self._captured_msg_count:
+                    tail = self.messages[-1]
                 text = manifest.render(agent=adapter, live_tail=tail)
         except Exception as exc:
             text = f"/pi failed: {exc}"
         self.box.print_text_box(LineKind.INFO, text)
+
+    def _preview_prompt(self):
+        """Render the request that WOULD be sent next, without sending it.
+
+        Builds the exact kwargs start_ai_request() would build from the
+        CURRENT state (system prompt + history + tools + server params) and
+        runs them through the prompt manifest's own render(), so the preview
+        shows the real parts with the real byte counts. Isolation guarantees:
+          - the global prompt_capture stores are saved, filled with the
+            preview body, then RESTORED (a request may be in flight);
+          - a throwaway PromptManifest snapshots the adapter's system nodes
+            (no record is added to the real manifest, so a later real /pi
+            still shows the actual last send);
+          - the real manifest's line map is untouched; drill-down numbers in
+            the preview resolve against the preview render only.
+
+        Fail-open: any error degrades to the manifest's own empty-session
+        message rather than breaking /pi.
+        """
+        from agent import prompt_capture
+        from agent.prompt_manifest import PromptManifest, PromptRecord
+
+        # The request that would go out next (mirrors start_ai_request).
+        messages = [{"role": "system", "content": self.system_prompt}] + list(self.messages)
+        kwargs = pb.build_api_kwargs(
+            "chat_completions", self.model, messages,
+            tools=self.tools, base_url=self.base_url,
+        )
+        kwargs["stream"] = True
+        body = json.dumps(kwargs).encode("utf-8")
+
+        # Save + fill the global capture stores; restore in finally.
+        saved_body = prompt_capture.get_wire_body()
+        saved_parts = prompt_capture.get_message_parts()
+        saved_chars = prompt_capture.get_last_prompt_chars()
+        try:
+            prompt_capture.set_wire_body(kwargs)
+            prompt_capture.set_message_parts(
+                prompt_capture._collect_message_slices(body))
+            prompt_capture.set_last_prompt_chars(len(body))
+
+            # Throwaway manifest with a record carrying the built components.
+            adapter = self._prompt_builder.agent_adapter
+            nodes = list(getattr(adapter, "_pm_system_nodes", None) or [])
+            preview = PromptManifest()
+            rec = PromptRecord(seq=1, system_components=nodes,
+                               label="(preview — not sent yet)")
+            preview._records.append(rec)
+            preview._next_seq = 2
+
+            # NO live tail here: unlike the between-turns /pi (where the last
+            # history entry is the one piece no request has sent yet), this
+            # preview builds its body FROM self.messages — every message is
+            # already in the captured wire body, so there is no unsent tail.
+            # Passing one would double-count it (see render()'s sys-slice skip:
+            # the same reasoning applies to a fully-captured history).
+            rendered = preview.render(agent=adapter, live_tail=None)
+            return ("[preview — no request sent yet; this is what the NEXT "
+                    "request would contain]\n\n" + rendered)
+        finally:
+            prompt_capture.set_wire_body(saved_body)
+            prompt_capture.set_message_parts(saved_parts)
+            prompt_capture.set_last_prompt_chars(saved_chars)
 
     def _flush_queued_message(self):
         """After a turn completes idle, send the next queued message (if any).

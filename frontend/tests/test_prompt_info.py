@@ -8,7 +8,12 @@ Verifies the REAL methods end-to-end against a real prompt build:
   - "/pi" renders the manifest overview table (INFO box) — system components,
     server parameters, tool schemas, conversation messages;
   - "/pi N" drills into part N's full text; an unknown N says "run /pi first";
-  - a never-sent adapter degrades to the manifest's empty-session message;
+  - BEFORE the first request, bare "/pi" falls back to a PREVIEW of the
+    request that would be sent next (isolated: real manifest + global capture
+    stores untouched, restored after);
+  - the live tail (last history entry) is shown only when no request has sent
+    it yet — mid-generation it would double-count the sent user message;
+  - a never-buildable state degrades to an error message, never a crash;
   - the command dispatch never sends anything to the model.
 
 Run:  .venv/bin/python frontend/tests/test_prompt_info.py
@@ -70,6 +75,12 @@ class _Stub:
         self.pending_tool_round = False
         self.queued_messages = []
         self.sent = []
+        # Attributes the /pi PREVIEW path reads (start_ai_request parity).
+        self.model = "test-model"
+        self.base_url = "http://127.0.0.1:1/"
+        self.system_prompt = "SYSTEM PROMPT TEXT"
+        self.tools = [{"type": "function",
+                       "function": {"name": "memory", "parameters": {}}}]
     def start_ai_request(self, text):
         self.sent.append(text)
     def _persist_message(self, role, text):
@@ -175,22 +186,137 @@ def test_pi_drill_down():
     print("PASS: /pi N drill-down (+ run-/pi-first for unknown parts)")
 
 
-def test_pi_without_any_send_degrades_gracefully():
-    class _Fresh:                      # no manifest, no nodes — plain object
-        pass
-    app = _Stub(_Fresh())
+def test_pi_without_any_send_shows_preview():
+    # Pre-first-request: no record/capture yet, so bare /pi falls back to a
+    # PREVIEW of the request that would be sent next (built from the real
+    # adapter's components + the stub's system prompt/history/tools).
+    adapter = _real_adapter()
+    app = _Stub(adapter)
+    app.on_submit("/pi")
+    assert not app.sent, f"/pi leaked into the model path: {app.sent}"
+    kind, text = app.box.rendered[-1]
+    assert kind == LineKind.INFO, f"rendered as {kind}, expected INFO"
+    assert "preview" in text.lower(), text[:200]
+    # The built system components appear as numbered rows (real build).
+    assert "system prompt" in text.lower() or "stable" in text.lower(), \
+        f"no component rows in preview: {text[:400]}"
+    # Tool schema + server parameters from the preview body.
+    assert "tool: memory" in text, f"tool row missing: {text[:400]}"
+    # The stub's history message is present too.
+    assert "hello" in text, f"user message row missing: {text[:400]}"
+    # The real manifest must NOT have gained a record (preview isolation).
+    from agent.prompt_manifest import get_or_create_manifest
+    manifest = get_or_create_manifest(adapter)
+    assert not getattr(manifest, "_records", None), \
+        "preview polluted the real manifest with a record"
+    print("PASS: /pi before first send shows an isolated preview")
+
+
+def test_pi_preview_restores_capture_stores():
+    # The preview must never clobber the global capture stores (a request may
+    # be in flight): save -> fill -> restore. Simulate an in-flight capture.
+    adapter = _real_adapter()
+    app = _Stub(adapter)
+    from agent import prompt_capture
+    sentinel_body = {"model": "IN-FLIGHT", "messages": []}
+    prompt_capture.set_wire_body(sentinel_body)
+    prompt_capture.set_message_parts(['{"role":"user","content":"inflight"}'])
+    prompt_capture.set_last_prompt_chars(4242)
+    try:
+        app.on_submit("/pi")
+        kind, text = app.box.rendered[-1]
+        assert kind == LineKind.INFO and "preview" in text.lower(), text[:200]
+        # Stores restored exactly.
+        assert prompt_capture.get_wire_body() is sentinel_body, \
+            "preview clobbered the in-flight wire body"
+        assert prompt_capture.get_last_prompt_chars() == 4242, \
+            "preview clobbered the char count"
+        assert len(prompt_capture.get_message_parts()) == 1, \
+            "preview clobbered the message slices"
+    finally:
+        prompt_capture.set_wire_body(None)
+        prompt_capture.set_message_parts([])
+        prompt_capture.set_last_prompt_chars(0)
+    print("PASS: /pi preview restores the global capture stores")
+
+
+def test_pi_drill_down_after_preview_uses_real_manifest():
+    # After a preview, a real send + /pi must show the REAL last request, not
+    # the preview (the preview used a throwaway manifest).
+    adapter = _real_adapter()
+    app = _Stub(adapter)
+    app.on_submit("/pi")                       # preview first
+    assert "preview" in app.box.rendered[-1][1].lower()
+    kwargs, body = _fake_request(app.messages)  # then a real capture
+    app.record_prompt_capture(kwargs, body)
     app.on_submit("/pi")
     kind, text = app.box.rendered[-1]
     assert kind == LineKind.INFO
-    assert "no api calls recorded" in text.lower(), text
-    print("PASS: /pi with no recorded send degrades gracefully")
+    assert "preview" not in text.lower(), \
+        f"real /pi still shows preview text: {text[:200]}"
+    assert "Prompt #1" in text, text[:200]
+    assert not app.sent
+    print("PASS: real /pi after a preview shows the actual last request")
+
+
+def test_pi_with_unbuildable_state_degrades_gracefully():
+    # If the preview cannot be built (the wire conversion fails), /pi must
+    # degrade to an error message rather than crash the TUI.
+    class _Fresh:                      # no manifest, no nodes — plain object
+        pass
+    app = _Stub(_Fresh())
+    import prompt_bridge as pb
+    orig_build = pb.build_api_kwargs
+    pb.build_api_kwargs = lambda *a, **k: (_ for _ in ()).throw(
+        RuntimeError("build broken"))
+    try:
+        app.on_submit("/pi")
+    finally:
+        pb.build_api_kwargs = orig_build
+    kind, text = app.box.rendered[-1]
+    assert kind == LineKind.INFO
+    assert "/pi failed" in text, text
+    print("PASS: /pi degrades gracefully when the preview cannot build")
+
+
+def test_pi_live_tail_only_when_unsent():
+    # The live tail (last history entry) is shown ONLY when no request has
+    # sent it yet. superhermes captures its body from self.messages at send
+    # time, so: mid-generation the last message IS in the captured body (no
+    # tail, no double-count); after the assistant reply is appended it is
+    # genuinely unsent (tail shown once).
+    adapter = _real_adapter()
+    app = _Stub(adapter)
+    kwargs, body = _fake_request(app.messages)   # captures [system, user]
+    app.record_prompt_capture(kwargs, body)
+    assert app._captured_msg_count == 1, app._captured_msg_count
+
+    # Mid-generation: history == captured -> no live tail, "hello" once.
+    app.on_submit("/pi")
+    text = app.box.rendered[-1][1]
+    assert text.count("hello") == 1, \
+        f"mid-gen double-counted the sent user message: {text[:400]}"
+
+    # After the turn: assistant reply appended AFTER the send -> real tail.
+    app.messages.append({"role": "assistant", "content": "the reply"})
+    app.on_submit("/pi")
+    text = app.box.rendered[-1][1]
+    assert "the reply" in text, \
+        f"unsent assistant reply missing as live tail: {text[:400]}"
+    assert text.count("hello") == 1, \
+        f"sent user message double-counted after turn: {text[:400]}"
+    print("PASS: /pi live tail appears only for genuinely unsent entries")
 
 
 def main():
     test_capture_feeds_stores_and_manifest()
     test_pi_renders_overview_table()
     test_pi_drill_down()
-    test_pi_without_any_send_degrades_gracefully()
+    test_pi_without_any_send_shows_preview()
+    test_pi_preview_restores_capture_stores()
+    test_pi_drill_down_after_preview_uses_real_manifest()
+    test_pi_with_unbuildable_state_degrades_gracefully()
+    test_pi_live_tail_only_when_unsent()
     print("\nAll /pi tests passed (real superhermes + bridge methods).")
     return 0
 
