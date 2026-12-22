@@ -25,6 +25,7 @@ import os
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -55,6 +56,14 @@ from new_memory_tool import NewMemoryTool, MemoryConfig   # noqa: E402
 
 # Maximum rows the composer band may grow to (it is anchored at its bottom).
 EDIT_MAX_ROWS = 6
+
+# Stall watchdog: seconds of socket silence (no connect, headers, or body
+# bytes) while a request is in flight before ONE diagnostic is rendered.
+# Generous on purpose — long prefills are legitimate silence under round-
+# robin serving; this catches HANGS, not slow work. Server-side prefill/
+# queue status events (proposal: llama.cpp improve/prefill-queue-status-api-
+# proposal.txt) will replace the guesswork with real state when they land.
+AI_STALL_SECONDS = 60
 
 # Commands this frontend handles. Unknown "/..." submits are guarded below —
 # they must never fall through to the model as prose (mirrors the CLI's
@@ -244,6 +253,15 @@ class Superhermes:
         self._http_error = False       # set by _extract_body on a 4xx/5xx answer
         self.ai_is_chunked = False    # Transfer-Encoding: chunked?
         self.ai_content_length = None # Content-Length, or None
+        # ── Stall watchdog ────────────────────────────────────────────
+        # A request in flight must keep producing SOME signal (connect,
+        # headers, or body bytes). Silence beyond AI_STALL_SECONDS while
+        # agent_streaming renders ONE diagnostic with the socket state —
+        # turning a silent "thinking..." hang into readable evidence
+        # (2026-12-22 stall incident: tool result rendered, then nothing;
+        # artifacts alone could not say which side dropped the ball).
+        self._ai_last_signal = None   # time of last socket signal this request
+        self._ai_stall_reported = False  # one diagnostic per stalled request
 
         # ── Director hook (spawned per generation completion) ──────────
         # director-v1 path comes from config input_hook.script (same file
@@ -1317,6 +1335,7 @@ class Superhermes:
             self.ai_phase = "connected"
             # Sync phase to io_obj so it watches for READABILITY next time, not writability
             io_obj.contexts["ai"]["phase"] = "connected"
+            self._note_ai_signal()   # watchdog: connect proves the server is reachable
             if self.ai_pending_request:
                 try:
                     self.ai_sock.sendall(self.ai_pending_request)
@@ -1334,6 +1353,7 @@ class Superhermes:
             return events
 
         # Process incoming bytes: HTTP headers + SSE stream or JSON body
+        self._note_ai_signal()   # watchdog: any bytes prove the server is alive
         self.ai_buffer += data
         body_bytes = self._extract_body()
         if not body_bytes:
@@ -1765,6 +1785,59 @@ class Superhermes:
         io.fds["ai"] = self.ai_sock.fileno()
         io.contexts["ai"] = {"sock": self.ai_sock, "phase": self.ai_phase}
         io.read_jobs.append(("ai", self._ai_read_handler))
+        # Start the stall watchdog for this request.
+        self._ai_last_signal = time.monotonic()
+        self._ai_stall_reported = False
+
+    def _note_ai_signal(self):
+        """Record socket activity (connect completion / headers / body bytes).
+
+        Called from every path where the AI socket proves alive: connect
+        completion in _ai_read_handler, header parse in _extract_body, and
+        any body bytes in _ai_read_handler. Resets the one-shot diagnostic
+        latch so a NEW stall after recovered activity is reported again.
+        """
+        self._ai_last_signal = time.monotonic()
+        self._ai_stall_reported = False
+
+    def _check_ai_stall(self):
+        """Watchdog tick (run()'s loop, once per event-loop iteration).
+
+        While a request is in flight (agent_streaming) and the socket has
+        been SILENT for AI_STALL_SECONDS, render ONE diagnostic with the
+        socket state — turning a silent "thinking..." hang into readable
+        evidence. Never kills or retries anything: diagnosis only, the
+        user stays in control (/stop interrupts; the request may still be
+        legitimately slow — long prefills are real under round-robin).
+        """
+        if not self.agent_streaming or self._ai_last_signal is None:
+            return
+        if self._ai_stall_reported:
+            return
+        silent = time.monotonic() - self._ai_last_signal
+        if silent < AI_STALL_SECONDS:
+            return
+        self._ai_stall_reported = True
+        # Socket state for the diagnostic (best-effort; never raises).
+        try:
+            sock_state = "none"
+            if self.ai_sock is not None:
+                sock_state = self.ai_sock.getsockname() and "open" or "?"
+                # Peer liveness probe without consuming data: SO_ERROR is
+                # 0 while the connection is healthy; a dead peer shows up
+                # here or at the next recv.
+                err = self.ai_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                sock_state += f", SO_ERROR={err}" if err else ", healthy"
+        except OSError:
+            sock_state = "probe failed"
+        self.box.print_text_box(
+            LineKind.DIAGNOSTICS,
+            f"No data from the server for {int(silent)}s while waiting.\n"
+            f"Request state: phase={self.ai_phase}, headers_parsed="
+            f"{self.ai_headers_parsed}, body_bytes={len(self.ai_buffer)}, "
+            f"socket: {sock_state}.\n"
+            "The server may be queuing or prefilling (legitimate silence) — "
+            "or the connection is stuck. /stop interrupts; waiting continues.")
 
     # ── Main loop ────────────────────────────────────────────────────────
 
@@ -1796,6 +1869,10 @@ class Superhermes:
                 # context dicts are shared by reference across clones, so phase
                 # updates in _ai_read_handler persist between iterations.
                 self.io_obj = io_obj
+
+                # Stall watchdog: one tick per event-loop iteration (the loop
+                # runs at least every 0.1s via get_events' timeout).
+                self._check_ai_stall()
 
                 changed = False
                 for event_type, fd_id, data in events:
