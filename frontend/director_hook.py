@@ -33,6 +33,24 @@ Public API (parent side):
     # os.close both fds. Decision logic lives in the caller: exit 0 + non-empty
     # stdout -> treat as user input; stderr -> diagnostics rendering.
 
+Presence commands (annotation-3, Michael's rulings 2026-12-22): The Director
+is ONE program with two modes — argv[1] selects hook mode (the 4-slot spawn
+above) or a command dispatch:
+
+    director-v1 afk     "" "" ""      # announce absence  -> exit 0, "presence: afk"
+    director-v1 present "" "" ""      # announce presence -> exit 0, "presence: present"
+
+Slots 2-4 are the unused hook slots passed as EMPTY strings (the waterproofing
+rule: a five-slot call is structurally unreachable from model-generated text,
+which can never carry argv). The interface is WRITE-ONLY — there is no query;
+clients track the mode they last set. Exit codes: 0 announced, 2 usage error,
+3 write failed (caller reports once and moves on — never blocks input).
+
+run_presence_command() below is the BLOCKING convenience wrapper for these
+(fork + pipes + reap); superhermes calls it from the composer-submit path,
+where latency is one local process exec — acceptable for a presence flip that
+must land BEFORE the agent's next turn is judged.
+
 This module is the SPAWN PRIMITIVE only. Wiring it into superhermes' event
 loop (deferred fork at generation completion, box rendering) lives in
 superhermes.py (_maybe_spawn_director / _on_director_closed).
@@ -121,3 +139,63 @@ def reap(pid: int) -> int:
         return status
     except (ChildProcessError, OSError):
         return -1
+
+
+def run_presence_command(script_path: str, mode: str):
+    """Announce presence: BLOCKING convenience wrapper over the spawn primitive.
+
+    argv shape (waterproofing — Michael, annotation-3): [script, mode, "", "", ""]
+    — the command word in argv[1], unused hook slots 2-4 as empty strings.
+    Returns (exit_code, stdout_text). Only exit 0 means "announced"; 2 = usage
+    error, 3 = write failed, -1 = spawn/reap failure. stderr is returned too so
+    the caller can render it as a diagnostic ONCE and move on (fail-open: a
+    presence write must never block input).
+
+    Latency note: this blocks the event loop for one local process exec (~ms),
+    acceptable for a presence flip that must land BEFORE the agent's next turn
+    is judged — the Director hook mode stays fully non-blocking as before.
+    """
+    if not script_path:
+        return (-1, "director_hook: no script path configured")
+    argv = [script_path, mode, "", "", ""]
+    try:
+        pid, out_fd, err_fd = spawn_director_script(script_path, argv)
+    except OSError as exc:
+        return (-1, f"director_hook: spawn failed: {exc}")
+
+    # Drain both pipes to EOF (the child exits quickly — presence writes are
+    # one atomic temp+rename), then reap. Bounded read so a misbehaving hook
+    # cannot wedge us on its output. Sequential drains are deadlock-safe HERE
+    # only because the Director emits one short line per channel; a hook that
+    # fills a 64K pipe before exiting would block the other drain — acceptable
+    # for our own trusted binary, flagged so future hooks know the constraint.
+    out_chunks = []
+    err_chunks = []
+    try:
+        while True:
+            data = os.read(out_fd, 4096)
+            if not data:
+                break
+            out_chunks.append(data)
+        while True:
+            data = os.read(err_fd, 4096)
+            if not data:
+                break
+            err_chunks.append(data)
+    finally:
+        for fd in (out_fd, err_fd):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    status = reap(pid)
+    exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+    out_text = b"".join(out_chunks).decode("utf-8", "replace").strip()
+    err_text = b"".join(err_chunks).decode("utf-8", "replace").strip()
+    # Surface stderr (if any) as a parenthetical so the caller's single
+    # diagnostic carries the full story. Exit 0 + clean stdout is the only
+    # success shape; everything else is reported once and ignored after.
+    if err_text:
+        out_text = f"{out_text} ({err_text})" if out_text else err_text
+    return (exit_code, out_text)

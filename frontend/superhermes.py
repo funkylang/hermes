@@ -19,6 +19,7 @@ context is carried over on launch, and every turn is persisted.
 """
 
 import atexit
+import datetime
 import json
 import os
 import signal
@@ -58,7 +59,8 @@ EDIT_MAX_ROWS = 6
 # Commands this frontend handles. Unknown "/..." submits are guarded below —
 # they must never fall through to the model as prose (mirrors the CLI's
 # unknown-command behaviour: say nothing was sent, suggest a near-miss).
-SUPPORTED_COMMANDS = ("/quit", "/stop", "/new", "/reset", "/help", "/pi")
+SUPPORTED_COMMANDS = ("/quit", "/stop", "/new", "/reset", "/afk", "/back",
+                      "/help", "/pi")
 
 
 def looks_like_slash_command(text):
@@ -261,6 +263,19 @@ class Superhermes:
         self.director_fd_roles = {}        # fd_id -> (hook_id, "out"|"err")
         self._director_seq = 0             # monotonic hook-id counter
 
+        # ── Presence (annotation-3 rulings, 2026-12-22) ─────────────────
+        # Default posture is PRESENT; absence is the explicit exception
+        # (/afk). ANY other text — or /back — announces presence. The flip
+        # happens at INPUT INTERCEPTION time (on_submit), by CALLING The
+        # Director (five-slot argv dispatch; it never writes state files
+        # itself). WRITE-ONLY interface: no query command exists, so this
+        # client tracks the mode it last set; reads for display are plain
+        # reads of the shared state file (allowed — reads are not writes).
+        self.presence_mode = "present"
+        self._presence_since = None       # datetime when AFK was announced
+        self._presence_diag_shown = False # one diagnostic per failure streak
+        self._status_phase = "ready"      # phase text shown before presence
+
     # ── Rendering ────────────────────────────────────────────────────────
 
     @staticmethod
@@ -296,6 +311,88 @@ class Superhermes:
         self.term.set_draw_colour(GREY)
         self.term.put(text.ljust(self.term.width), 1, self.height)
         self.term.reset_colours()
+
+    # ── Presence / AFK (annotation-3 rulings, 2026-12-22) ────────────────
+    # Michael: "/afk" announces absence; ANY other text — or "/back" —
+    # announces presence. The flip happens at INPUT INTERCEPTION time
+    # (on_submit), by CALLING The Director — the frontend never writes
+    # Director state files itself. WRITE-ONLY interface: no query exists,
+    # so the client tracks the mode it last set (reads for display are
+    # plain reads of the shared state file — allowed, not writes).
+
+    def _presence_state_path(self):
+        """Canonical shared presence file (read-only; the Director owns it)."""
+        return "/home/agents/workspace/director/state/shared/presence.txt"
+
+    def read_presence_file(self):
+        """Plain read of the shared state file (R3: reads are not writes).
+
+        The Director writes "present" or "afk <ISO-timestamp>"; we take the
+        first word. Returns "present"/"afk"/None (unavailable -> caller falls
+        back to its tracked mode; the Director's read side fails safe to
+        present anyway).
+        """
+        try:
+            with open(self._presence_state_path(), encoding="utf-8") as f:
+                raw = f.read().strip()
+            first = raw.split()[0].lower() if raw else ""
+            return first if first in ("present", "afk") else None
+        except (OSError, IndexError):
+            return None
+
+    def announce_presence(self, mode):
+        """Set presence via The Director's command dispatch. Fail-open.
+
+        argv shape (waterproofing): [script, mode, "", "", ""] — five slots,
+        unused hook slots empty. Exit 0 = announced; 2 = usage error; 3 =
+        write failed; -1 = spawn/reap failure. On any failure: ONE diagnostic
+        (per failure streak — reset on the next success) and CONTINUE; the
+        user's text still reaches the agent, only the presence fact lags.
+        """
+        exit_code, out_text = director_hook.run_presence_command(
+            self.director_script, mode)
+        if exit_code == 0:
+            self.presence_mode = mode
+            self._presence_since = (
+                datetime.datetime.now() if mode == "afk" else None)
+            self._presence_diag_shown = False
+            self.draw_status(self.status_text())
+            return True
+        # No Director configured -> no presence fact to set; stay silent
+        # (the tracked default "present" stands, per the fail-safe posture).
+        if not self.director_script:
+            return False
+        # Failure discipline: report once, move on — never retry-storm,
+        # never block input on it (matches the fail-open philosophy).
+        if not self._presence_diag_shown:
+            self._presence_diag_shown = True
+            detail = out_text or f"exit {exit_code}"
+            self.box.print_text_box(
+                LineKind.DIAGNOSTICS,
+                f"Director presence write failed ({mode}): {detail}\n"
+                "Continuing — only the presence fact lags.")
+        return False
+
+    def status_text(self):
+        """Status line = phase text + user-presence segment (R6 display).
+
+        Presence source: the file just set/last set. The write-only interface
+        has no query, so the client tracks its last-set mode; the file read is
+        a plain read for display (falls back to the tracked mode when the file
+        is unavailable — the Director fails safe to present on unreadable
+        state). AFK carries a since-when timestamp.
+        """
+        seg = "present"
+        if self.presence_mode == "afk":
+            seg = "AFK"
+            if self._presence_since:
+                seg += f" since {self._presence_since:%H:%M}"
+        return f"{self._status_phase}  |  user: {seg}"
+
+    def draw_status_with_presence(self, phase_text):
+        """Record the phase text and redraw the status line with presence."""
+        self._status_phase = phase_text
+        self.draw_status(self.status_text())
 
     # Composer-box header rule: derived from the INPUT kind in the shared
     # box palette (box_display.kind_infos), so it never drifts from the boxes.
@@ -435,11 +532,11 @@ class Superhermes:
             # get_events(), whose state was already cloned — registering fds on
             # self.io_obj now would be lost. Instead, flag it so run()'s AI_DONE
             # handler forks after get_events returns (when state is synced).
-            self.draw_status("tooling...")
+            self.draw_status_with_presence("tooling...")
             self.pending_tool_round = True
         else:
             self._append_assistant_history()
-            self.draw_status("ready")
+            self.draw_status_with_presence("ready")
             # NB: no queue flush here — this runs inside get_events, before
             # run()'s AI_DONE handler has closed the finished socket. Flushing
             # now would hand run() the WRONG socket to close (it would kill the
@@ -940,7 +1037,7 @@ class Superhermes:
         self.ai_content_length = None
         self.agent_streaming = True
         self._stream_started = False
-        self.draw_status("thinking...")
+        self.draw_status_with_presence("thinking...")
         self._register_ai_socket()
 
     def _stop_current(self):
@@ -988,7 +1085,7 @@ class Superhermes:
         self._stream_started = False
         self.round_tool_calls = []
         self.tool_results = {}
-        self.draw_status("stopped")
+        self.draw_status_with_presence("stopped")
         self._render_composer()
         # NOTE: deliberately do NOT flush queued messages here — the user
         # stopped on purpose; queued text waits for the next natural turn end.
@@ -1208,7 +1305,7 @@ class Superhermes:
         self.ai_content_length = None
         self.agent_streaming = True
         self._stream_started = False
-        self.draw_status("thinking...")
+        self.draw_status_with_presence("thinking...")
 
     def _ai_read_handler(self, io_obj, fd_id, data):
         """Called by get_events() when AI socket is ready (connect or data)."""
@@ -1446,6 +1543,20 @@ class Superhermes:
         if text == "/stop":
             self._stop_current()
             return
+        # ── Presence commands (annotation-3, Michael's rulings) ─────────
+        # Interception-time flip: the presence fact is set by CALLING The
+        # Director here — never in the hook (which fires only after
+        # generations), and the frontend never writes state files itself.
+        # /afk announces absence; ANY other text (or /back) announces
+        # presence. Both commands are INVISIBLE to the agent (swallowed like
+        # stop/reset/quit/pi — ruling c); ordinary text sets presence=present
+        # silently ALONGSIDE reaching the agent as its message.
+        if text == "/afk":
+            self.announce_presence("afk")
+            return
+        if text == "/back":
+            self.announce_presence("present")
+            return
         # /new: reset the conversation to a fresh session (hermes /reset).
         # /reset is accepted as an alias — the Director hook emits CLI-style
         # commands, and this keeps its output working unchanged.
@@ -1460,6 +1571,10 @@ class Superhermes:
                 "  /quit   leave the TUI",
                 "  /stop   interrupt the in-flight response / tool round",
                 "  /new    reset to a fresh session (alias: /reset)",
+                "  /afk    announce absence (the Director tells the agent"
+                " to continue without you)",
+                "  /back   announce presence (any ordinary text does this"
+                " too — /back is just sugar)",
                 "  /pi     what the last request was made of (before the "
                 "first send: a preview of the next one)",
                 "  /help   this list",
@@ -1479,6 +1594,13 @@ class Superhermes:
         if looks_like_slash_command(text):
             self.box.print_text_box(LineKind.ERROR, unknown_command_text(text))
             return
+        # Ruling (b): ANY ordinary text announces PRESENCE — the default
+        # posture; absence is the explicit exception. The flip happens HERE,
+        # at interception time, silently alongside the message reaching the
+        # agent. Director-injected text is NOT human input and never flips
+        # presence (the agent cannot fake presence via model output).
+        if not director_injected:
+            self.announce_presence("present")
         # A turn is in flight: queue instead of dropping — the text would be
         # silently lost otherwise (and its User box + DB row would lie). Each
         # entry carries its origin (text, from_director) so a Director
@@ -1486,7 +1608,7 @@ class Superhermes:
         if self.agent_streaming or self.pending_tool_round:
             self.queued_messages.append((text, director_injected))
             n = len(self.queued_messages)
-            self.draw_status(f"queued ({n} waiting)")
+            self.draw_status_with_presence(f"queued ({n} waiting)")
             return
         # Director-injected text renders under the Director label — it is NOT
         # the human user speaking (the queue-flush path does the same). The
@@ -1658,7 +1780,7 @@ class Superhermes:
                 LineKind.PROCESS,
                 f"continuing from previous session "
                 f"({len(self._prev_ctx_note)} messages carried over)")
-        self.draw_status("ready")
+        self.draw_status_with_presence("ready")
         self._render_composer()
         self.editor.focus()
 

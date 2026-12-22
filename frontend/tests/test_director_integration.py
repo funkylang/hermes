@@ -178,10 +178,167 @@ def test_empty_stdout_keeps_human_in_control():
         print("PASS: exit 0 + empty stdout -> nothing happens (human in control)")
 
 
+# ── Presence / AFK (annotation-3 rulings) ─────────────────────────────────
+
+class _PresenceStub(_Stub):
+    """_Stub extended with the presence state + the hooks on_submit touches.
+
+    Unlike _Stub (which records on_submit calls to prove stdout routing), this
+    stub binds the REAL superhermes on_submit so the presence commands are
+    dispatched for real — only the I/O edges (send/persist/render) are stubbed.
+    """
+    def __init__(self, script):
+        super().__init__(script)
+        self.presence_mode = "present"
+        self._presence_since = None
+        self._presence_diag_shown = False
+        self._status_phase = "ready"
+        # on_submit's ordinary-text path needs these (presence test only).
+        self.agent_streaming = False
+        self.pending_tool_round = False
+        self.queued_messages = []
+        self.messages = []
+        self._captured_msg_count = 0
+        self.status_draws = []
+        # Bind the REAL on_submit (the stub's recorder must not shadow it).
+        object.__setattr__(self, "on_submit",
+                           superhermes.Superhermes.on_submit.__get__(self))
+    def draw_status(self, text):
+        self.status_draws.append(text)
+    def _persist_message(self, role, text):
+        pass
+    def start_ai_request(self, text):
+        pass
+    def _register_ai_socket(self):
+        pass
+    def print_user_message(self, text):
+        pass
+
+
+def test_afk_command_swallows_and_announces():
+    """/afk: calls The Director with mode=afk; the word NEVER reaches the agent."""
+    with tempfile.TemporaryDirectory() as td:
+        stub = _make_stub_script(td, 'echo "presence: afk"\nexit 0\n')
+        app = _PresenceStub(stub)
+        # Bind the real announce_presence (it calls run_presence_command).
+        SH.announce_presence.__get__(app)   # exists via __getattr__
+        app.on_submit("/afk")
+        assert app.presence_mode == "afk", f"mode not set: {app.presence_mode}"
+        assert app._presence_since is not None, "AFK since-timestamp missing"
+        # Ruling (c): swallowed — never rendered as a user message, never queued.
+        assert not app.submitted, f"/afk leaked to the agent: {app.submitted!r}"
+        assert app.queued_messages == [], "/afk queued"
+    print("PASS: /afk announces absence + swallows the word (invisible to agent)")
+
+
+def test_back_command_announces_presence():
+    """/back: optional sugar — calls The Director with mode=present."""
+    with tempfile.TemporaryDirectory() as td:
+        stub = _make_stub_script(td, 'echo "presence: present"\nexit 0\n')
+        app = _PresenceStub(stub)
+        app.presence_mode = "afk"           # start AFK, then come back
+        app.on_submit("/back")
+        assert app.presence_mode == "present", f"mode not restored: {app.presence_mode}"
+        assert app._presence_since is None, "AFK timestamp not cleared"
+        assert not app.submitted, f"/back leaked to the agent: {app.submitted!r}"
+    print("PASS: /back announces presence (sugar over any-text rule)")
+
+
+def test_ordinary_text_announces_presence_alongside_sending():
+    """Ruling (b): ANY ordinary text sets presence=present AND reaches the agent."""
+    with tempfile.TemporaryDirectory() as td:
+        stub = _make_stub_script(td, 'echo "presence: present"\nexit 0\n')
+        app = _PresenceStub(stub)
+        app.presence_mode = "afk"
+        sent = []
+        app.start_ai_request = lambda text: sent.append(text)
+        app.on_submit("hey, you there?")
+        assert app.presence_mode == "present", f"text did not restore presence: {app.presence_mode}"
+        assert sent == ["hey, you there?"], f"text did not reach the agent: {sent!r}"
+    print("PASS: ordinary text -> presence=present silently + message still sent")
+
+
+def test_director_injected_text_does_not_flip_presence():
+    """The agent cannot fake presence: Director-injected text never flips it."""
+    with tempfile.TemporaryDirectory() as td:
+        stub = _make_stub_script(td, 'exit 0\n')   # would fail the write anyway
+        app = _PresenceStub(stub)
+        app.presence_mode = "afk"
+        writes = []
+        # Intercept at the MODULE level (announce_presence calls
+        # director_hook.run_presence_command as a global lookup), proving no
+        # Director call is made for injected text.
+        import director_hook as dh
+        real = dh.run_presence_command
+        dh.run_presence_command = lambda *a, **k: (writes.append(a), (0, ""))[1]
+        try:
+            app.on_submit("continue working", director_injected=True)
+        finally:
+            dh.run_presence_command = real
+        assert writes == [], f"Director presence call made for injected text: {writes!r}"
+        assert app.presence_mode == "afk", "injected text flipped presence"
+    print("PASS: Director-injected text never flips presence (waterproofing)")
+
+
+def test_presence_failure_is_fail_open_and_one_shot():
+    """A failing Director write: one diagnostic, input still flows, no retry-storm."""
+    with tempfile.TemporaryDirectory() as td:
+        stub = _make_stub_script(td, 'echo "write failed" >&2\nexit 3\n')
+        app = _PresenceStub(stub)
+        sent = []
+        app.start_ai_request = lambda text: sent.append(text)
+        app.on_submit("hello")            # presence write fails (exit 3)
+        # One diagnostic rendered ...
+        diag = [t for k, t in app.box.rendered if k == LineKind.DIAGNOSTICS]
+        assert len(diag) == 1, f"expected exactly 1 diagnostic, got {len(diag)}: {app.box.rendered!r}"
+        assert "presence write failed" in diag[0], diag[0]
+        # ... the mode is NOT updated (write failed), and the text still flows.
+        assert app.presence_mode == "present", "failed write changed tracked mode"
+        assert sent == ["hello"], f"input blocked by failed presence write: {sent!r}"
+        # Second failure in the same streak: NO second diagnostic (one-shot).
+        app.on_submit("again")
+        diag = [t for k, t in app.box.rendered if k == LineKind.DIAGNOSTICS]
+        assert len(diag) == 1, f"diagnostic repeated on failure streak: {len(diag)}"
+    print("PASS: presence write failure -> one diagnostic, input flows, no retry-storm")
+
+
+def test_status_text_shows_presence():
+    """R6 display: status line carries present/AFK (+ since) alongside phase."""
+    with tempfile.TemporaryDirectory() as td:
+        stub = _make_stub_script(td, 'exit 0\n')
+        app = _PresenceStub(stub)
+        app._status_phase = "ready"
+        assert "user: present" in app.status_text(), app.status_text()
+        app.presence_mode = "afk"
+        import datetime
+        app._presence_since = datetime.datetime(2026, 12, 22, 14, 5)
+        txt = app.status_text()
+        assert "user: AFK since 14:05" in txt, txt
+        assert txt.startswith("ready"), txt
+    print("PASS: status text shows phase + user presence (AFK since HH:MM)")
+
+
+def test_no_director_configured_is_silent_noop():
+    """Without a Director script there is no presence fact: stay silent."""
+    with tempfile.TemporaryDirectory() as td:
+        app = _PresenceStub("")          # director_script = ""
+        app.on_submit("/afk")
+        assert not app.box.rendered, f"unexpected diagnostic without Director: {app.box.rendered!r}"
+        assert app.presence_mode == "present", "mode changed without a Director"
+    print("PASS: no Director configured -> silent no-op (tracked default stands)")
+
+
 def main():
     test_lifecycle_stdout_becomes_user_input()
     test_nonzero_exit_keeps_human_in_control()
     test_empty_stdout_keeps_human_in_control()
+    test_afk_command_swallows_and_announces()
+    test_back_command_announces_presence()
+    test_ordinary_text_announces_presence_alongside_sending()
+    test_director_injected_text_does_not_flip_presence()
+    test_presence_failure_is_fail_open_and_one_shot()
+    test_status_text_shows_presence()
+    test_no_director_configured_is_silent_noop()
     print("\nAll director INTEGRATION tests passed (real superhermes methods).")
     return 0
 

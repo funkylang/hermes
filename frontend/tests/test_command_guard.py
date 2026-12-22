@@ -45,6 +45,16 @@ class _Stub:
         self.sent = []
         self.persisted = []
         self.user_printed = []
+        # Presence state (annotation-3): on_submit's ordinary-text path calls
+        # announce_presence, which needs these. director_script="" makes the
+        # presence write a silent no-op (no Director configured) — these tests
+        # are about command dispatch, not presence mechanics (which have their
+        # own suite in test_director_integration.py).
+        self.director_script = ""
+        self.presence_mode = "present"
+        self._presence_since = None
+        self._presence_diag_shown = False
+        self._status_phase = "ready"
     def start_ai_request(self, text):
         self.sent.append(text)
     def _persist_message(self, role, text):
@@ -54,6 +64,8 @@ class _Stub:
     def _register_ai_socket(self):
         pass
     def draw_status(self, text):
+        pass
+    def draw_status_with_presence(self, phase_text):
         pass
     # Bind the REAL superhermes methods (no re-implementation).
     def __getattr__(self, name):

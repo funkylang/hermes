@@ -105,8 +105,45 @@ def test_default_argv():
     print("PASS: default argv (script-only execvp)")
 
 
+def test_presence_command_shape_and_exit_codes():
+    """run_presence_command: five-slot argv shape + exit-code passthrough.
+
+    The stub echoes its argv back so the WATERPROOFING rule is verifiable:
+    exactly [script, mode, "", "", ""] — command word in argv[1], unused hook
+    slots 2-4 empty strings (a payload in those slots must be rejected by the
+    real Director with exit 2; here we prove the SHAPE superhermes sends).
+    """
+    with tempfile.TemporaryDirectory() as td:
+        # Stub echoes argv[1] and whether slots 2-4 are all empty.
+        stub = _write_stub(
+            td,
+            'echo "mode=$1"\n'
+            '[ -z "$2" ] && [ -z "$3" ] && [ -z "$4" ] && echo "slots-empty"\n'
+            'exit 0\n')
+        code, out = director_hook.run_presence_command(stub, "afk")
+        assert code == 0, f"expected exit 0, got {code}: {out!r}"
+        assert "mode=afk" in out, f"argv[1] not the mode: {out!r}"
+        assert "slots-empty" in out, f"slots 2-4 not empty strings: {out!r}"
+
+        # Exit-code passthrough (usage error / write failure shapes).
+        usage = _write_stub(td, 'echo "director: usage"\nexit 2\n')
+        code, out = director_hook.run_presence_command(usage, "bogus")
+        assert code == 2, f"expected exit 2 passthrough, got {code}"
+        failed = _write_stub(td, 'echo "write failed" >&2\nexit 3\n')
+        code, out = director_hook.run_presence_command(failed, "present")
+        assert code == 3, f"expected exit 3 passthrough, got {code}"
+        # stderr surfaced alongside stdout for the caller's one-shot diagnostic.
+        assert "write failed" in out, f"stderr not surfaced: {out!r}"
+
+        # No script configured -> (-1, reason), never raises.
+        code, out = director_hook.run_presence_command("", "afk")
+        assert code == -1 and "no script path" in out, f"empty path: {code} {out!r}"
+    print("PASS: presence command (five-slot shape, exit codes, stderr surfacing)")
+
+
 if __name__ == "__main__":
     test_happy_path()
     test_exec_failure_fail_open()
     test_default_argv()
+    test_presence_command_shape_and_exit_codes()
     print("\nAll director_hook primitive tests passed.")
