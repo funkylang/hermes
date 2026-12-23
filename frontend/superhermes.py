@@ -1674,12 +1674,6 @@ class Superhermes:
             elif not getattr(manifest, "_records", None):
                 # Pre-first-request preview (see docstring).
                 text = self._preview_prompt()
-                try:
-                    rules_sec = self._rules_section()
-                    if rules_sec:
-                        text = text + "\n\n" + rules_sec
-                except Exception as exc:
-                    text = text + f"\n\n(rules section unavailable: {exc})"
             else:
                 # LIVE TAIL rule (superhermes variant of the CLI's): a live
                 # tail is the last history entry ONLY when no request has sent
@@ -1694,74 +1688,9 @@ class Superhermes:
                 if len(self.messages) > self._captured_msg_count:
                     tail = self.messages[-1]
                 text = manifest.render(agent=adapter, live_tail=tail)
-            # Append the rules-governance section (see _rules_section).
-            try:
-                rules_sec = self._rules_section()
-                if rules_sec:
-                    text = text + "\n\n" + rules_sec
-            except Exception as exc:
-                text = text + f"\n\n(rules section unavailable: {exc})"
         except Exception as exc:
             text = f"/pi failed: {exc}"
         self.box.print_text_box(LineKind.INFO, text)
-
-    def _rules_section(self) -> str:
-        """/pi section: the system-wide rules files behind this agent's prompt.
-
-        /home/agents/rules/ holds USER-OWNED governance (01-rules … 05 and any
-        others) that the hermes core injects into EVERY agent's system prompt at
-        session start. Showing it here answers "where does my configuration come
-        from": which files exist, their size (the byte cost in every request),
-        who owns them, and that edits go through the user — agents only report.
-
-        Read-only: we stat/list and read sizes; we never write or suggest
-        changes to these files (governance rule 01-rules). Unreadable files are
-        listed as unreadable rather than guessed at.
-        """
-        import os, time
-        rules_dir = "/home/agents/rules"
-        try:
-            entries = sorted(os.listdir(rules_dir))
-        except Exception as exc:
-            return f"Rules ({rules_dir}): not readable ({exc})"
-        files = []
-        for name in entries:
-            path = os.path.join(rules_dir, name)
-            try:
-                st = os.stat(path)
-            except Exception as exc:
-                files.append((name, None, None, f"stat failed: {exc}"))
-                continue
-            if not os.path.isfile(path):
-                files.append((name, None, None, "not a regular file"))
-                continue
-            owner = ""
-            try:
-                import pwd
-                owner = pwd.getpwuid(st.st_uid).pw_name
-            except Exception:
-                owner = str(st.st_uid)
-            mtime = time.strftime("%Y-%m-%d", time.localtime(st.st_mtime))
-            files.append((name, st.st_size, owner + " · " + mtime, None))
-        total = sum(sz for (_n, sz, _o, err) in files if sz is not None and err is None)
-        lines = [f"RULES — system-wide governance ({rules_dir})"]
-        lines.append("User-owned; injected into every agent's system prompt.")
-        lines.append("Edits: report to the user only — agents never modify these.")
-        lines.append("")
-        w_name = max((len(n) for (n, _s, _o, _e) in files), default=4)
-        w_size = 8
-        hdr = f"  {'file'.ljust(w_name)}  {'size':>7}  owner · modified"
-        lines.append(hdr)
-        lines.append("  " + "-" * (len(hdr) - 2))
-        for (name, sz, meta, err) in files:
-            if err is not None:
-                lines.append(f"  {name.ljust(w_name)}  {'—':>7}  {err}")
-            else:
-                lines.append(f"  {name.ljust(w_name)}  {sz:>7}  {meta}")
-        lines.append("")
-        lines.append(f"  {len(files)} files, {total} bytes — the standing-rules "
-                     f"component of every request's system prompt.")
-        return "\n".join(lines)
 
     def _preview_prompt(self):
         """Render the request that WOULD be sent next, without sending it.
