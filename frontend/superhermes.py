@@ -224,6 +224,11 @@ class Superhermes:
         self.messages = list(self._prev_ctx_note or [])
         self._assistant_buffer = ""  # current response text (for history)
         self._tool_calls_buf = []   # current response tool-call fragments
+        # Reasoning stream (thinking tokens, delta.reasoning_content): rendered
+        # into a REASONING box while it arrives, accumulated per generation for
+        # the Director payload. Box lifecycle mirrors _assistant_buffer/_stream_started.
+        self._reasoning_buffer = ""
+        self._reasoning_stream_started = False
         # Conversation-message count of the last captured request (set in
         # record_prompt_capture). /pi compares it against len(self.messages)
         # to tell an already-sent last entry from a genuinely unsent tail.
@@ -247,6 +252,11 @@ class Superhermes:
         self.ai_sock = None
         self.ai_phase = None          # "connecting" | "connected" | None
         self.ai_pending_request = None  # bytes to send when connected
+        self.ai_send_offset = 0         # how much of it already reached the kernel
+        # Set by the connect-completion handler once SO_ERROR proves the socket
+        # is up; gates the run() send-resume nudge (sending before connect
+        # completes would raise ENOTCONN and abort a healthy request).
+        self._ai_connect_done = False
         self.ai_buffer = b""          # accumulated raw body bytes (post-headers)
         self.ai_sse_line_buf = ""     # partial SSE line across recv boundaries
         self.ai_headers_parsed = False  # one-shot header-parse latch per request
@@ -518,10 +528,33 @@ class Superhermes:
         self._assistant_buffer = text  # non-streamed: save for history on finish
 
     # Streaming agent output: tokens stream into an open RESPONSE box.
+    def _stream_reasoning_token(self, delta_text):
+        """Stream a thinking token into the open REASONING box.
+
+        The reasoning stream arrives BEFORE the answer (delta.reasoning_content),
+        so it owns the streaming slot first; the first content token then closes
+        this box and opens the RESPONSE box (BoxPrinter allows one open stream
+        at a time — the two boxes are sequential, never interleaved). Reasoning
+        that arrives after content has started is still accumulated for the
+        Director payload, just not re-opened into a second box mid-answer.
+        """
+        self._reasoning_buffer += delta_text  # keep a copy for the Director
+        if getattr(self, "_stream_started", False):
+            return  # answer already streaming — don't fight it for the slot
+        if not getattr(self, "_reasoning_stream_started", False):
+            self.box.stream_start(LineKind.REASONING)
+            self._reasoning_stream_started = True
+        self.box.stream_text_token(delta_text)
+
     def _stream_agent_token(self, delta_text):
         """Stream a token into the active response box."""
         if not getattr(self, "_stream_started", False):
-            # First token: open the response box (header rule + colours).
+            # First content token: close a still-open reasoning box so the two
+            # stream sequentially (one open stream at a time in BoxPrinter).
+            if getattr(self, "_reasoning_stream_started", False):
+                self.box.finish_stream()
+                self._reasoning_stream_started = False
+            # Open the response box (header rule + colours).
             self.box.stream_start(LineKind.RESPONSE)
             self._stream_started = True
         self._assistant_buffer += delta_text  # keep a copy for history
@@ -539,6 +572,11 @@ class Superhermes:
         # always terminate the last SSE event with a newline).
         if self.ai_sse_line_buf.strip():
             self._process_sse_lines(self.ai_sse_line_buf + "\n")
+        if getattr(self, "_reasoning_stream_started", False):
+            # A reasoning-only generation (e.g. finish_reason=tool_calls with no
+            # answer text) still owes its box a proper close.
+            self.box.finish_stream()
+            self._reasoning_stream_started = False
         if getattr(self, "_stream_started", False):
             # finish_stream() flushes held-back text and restores window colours.
             self.box.finish_stream()
@@ -572,7 +610,9 @@ class Superhermes:
         if not self.director_script:
             return  # no Director configured — nothing to do
         content = self._assistant_buffer          # response text this generation
-        reasoning = getattr(self, "_reasoning_buffer", "") or ""  # not tracked yet -> ""
+        # This generation's thinking stream (delta.reasoning_content tokens,
+        # accumulated in _stream_reasoning_token; getattr keeps stubs safe).
+        reasoning = getattr(self, "_reasoning_buffer", "") or ""
         finish_reason = "tool_calls" if self._tool_calls_buf else "stop"
         meta = {
             "session_id": self.session_id,
@@ -1004,6 +1044,7 @@ class Superhermes:
         self.round_tool_calls = []
         self.tool_results = {}
         self._assistant_buffer = ""
+        self._reasoning_buffer = ""   # next generation gets a fresh thinking box
         self._continue_with_tool_results()
 
     def _continue_with_tool_results(self):
@@ -1040,11 +1081,15 @@ class Superhermes:
         sock.setblocking(False)
         try:
             sock.connect((host, port))
-            self.ai_phase = "connected"
-            sock.sendall(http_request)
-        except BlockingIOError:
-            self.ai_phase = "connecting"
-            self.ai_pending_request = http_request
+        except OSError:
+            pass  # EINPROGRESS (normal for non-blocking) or immediate failure —
+                   # the handler's SO_ERROR check verifies and reports either way
+        # Resumable drain via the handler (offset-tracked); stays "connecting"
+        # until fully sent so a partial delivery never deadlocks.
+        self.ai_phase = "connecting"
+        self.ai_pending_request = http_request
+        self.ai_send_offset = 0
+        self._ai_connect_done = False
 
         self.ai_sock = sock
         self.ai_buffer = b""
@@ -1055,6 +1100,7 @@ class Superhermes:
         self.ai_content_length = None
         self.agent_streaming = True
         self._stream_started = False
+        self._reasoning_stream_started = False
         self.draw_status_with_presence("thinking...")
         self._register_ai_socket()
 
@@ -1101,6 +1147,7 @@ class Superhermes:
         self.pending_tool_round = False
         self.agent_streaming = False
         self._stream_started = False
+        self._reasoning_stream_started = False
         self.round_tool_calls = []
         self.tool_results = {}
         self.draw_status_with_presence("stopped")
@@ -1274,6 +1321,8 @@ class Superhermes:
         self.messages.append({"role": "user", "content": user_text})
         self._assistant_buffer = ""  # accumulate this response for history
         self._tool_calls_buf = []   # accumulate streamed tool-call fragments
+        self._reasoning_buffer = ""          # per-generation thinking text
+        self._reasoning_stream_started = False
         messages = [{"role": "system", "content": self.system_prompt}] + self.messages
         kwargs = pb.build_api_kwargs(
             "chat_completions", self.model, messages,
@@ -1306,13 +1355,16 @@ class Superhermes:
 
         try:
             sock.connect((host, port))
-            # Connect completed immediately (rare for localhost)
-            self.ai_phase = "connected"
-            sock.sendall(http_request)
-        except BlockingIOError:
-            # Non-blocking connect in progress — io_object will detect completion
-            self.ai_phase = "connecting"
-            self.ai_pending_request = http_request
+        except OSError:
+            pass  # EINPROGRESS (normal for non-blocking) or immediate failure —
+                   # the handler's SO_ERROR check verifies and reports either way
+        # The request goes out through the handler's RESUMABLE drain (offset-
+        # tracked via ai_send_offset); phase stays "connecting" until it is
+        # fully sent, so a partial delivery resumes instead of deadlocking.
+        self.ai_phase = "connecting"
+        self.ai_pending_request = http_request
+        self.ai_send_offset = 0
+        self._ai_connect_done = False
 
         self.ai_sock = sock
         self.ai_buffer = b""
@@ -1323,7 +1375,60 @@ class Superhermes:
         self.ai_content_length = None
         self.agent_streaming = True
         self._stream_started = False
+        self._reasoning_stream_started = False
         self.draw_status_with_presence("thinking...")
+
+    def _drain_ai_send(self):
+        """Push the pending request out as far as the socket accepts — resumable.
+
+        ``sendall`` on a NON-BLOCKING socket raises BlockingIOError after a
+        partial delivery and forgets how far it got; the 2026-12-24 hang was
+        exactly that: the remainder sat in ai_pending_request forever while the
+        client waited for a response and the server waited for the missing body
+        bytes. This drain tracks ``ai_send_offset`` and resumes on every
+        writable cycle until the whole request is out.
+
+        Returns None when the request is fully sent (or none pending); an error
+        string on terminal failure (caller reports + aborts)."""
+        if not self.ai_pending_request:
+            return None
+        while self.ai_send_offset < len(self.ai_pending_request):
+            chunk = self.ai_pending_request[self.ai_send_offset:]
+            try:
+                sent = self.ai_sock.send(chunk)
+            except BlockingIOError:
+                break  # buffer full — resume on the next writable cycle
+            except OSError as e:
+                return f"request send failed: {e}"
+            if sent <= 0:
+                return "request send failed: the server closed the connection"
+            self.ai_send_offset += sent
+        if self.ai_send_offset >= len(self.ai_pending_request):
+            self.ai_pending_request = None
+            self.ai_send_offset = 0
+        return None
+
+    def _abort_ai_request(self, io_obj):
+        """Cleanly tear down a request that failed before/while sending.
+
+        Detaches the socket from the io object, closes it, resets the turn
+        state and reports ready. No AI_DONE event needed: nothing was streamed
+        and no tool round can be pending on a pre-response failure."""
+        if io_obj is not None and "ai" in getattr(io_obj, "fds", {}):
+            del io_obj.fds["ai"]
+            io_obj.contexts.pop("ai", None)
+            io_obj.read_jobs = [r for r in io_obj.read_jobs if r[0] != "ai"]
+        if self.ai_sock:
+            try:
+                self.ai_sock.close()
+            except OSError:
+                pass
+            self.ai_sock = None
+        self.ai_pending_request = None
+        self.ai_send_offset = 0
+        self._ai_connect_done = False
+        self.agent_streaming = False
+        self.draw_status_with_presence("ready")
 
     def _ai_read_handler(self, io_obj, fd_id, data):
         """Called by get_events() when AI socket is ready (connect or data)."""
@@ -1331,17 +1436,32 @@ class Superhermes:
 
         # Handle connect completion: data=None means the socket just became writable/connected
         if data is None and self.ai_phase == "connecting":
-            # io_object already checked SO_ERROR; we get here only on success
-            self.ai_phase = "connected"
-            # Sync phase to io_obj so it watches for READABILITY next time, not writability
-            io_obj.contexts["ai"]["phase"] = "connected"
+            # io_object calls this on EVERY writable-while-connecting cycle and
+            # does NOT distinguish connect success from failure — verify SO_ERROR.
+            try:
+                err = self.ai_sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            except OSError:
+                err = -1
+            if err:
+                self.print_error(
+                    f"Could not connect to {self.base_url} (OS error {err}).")
+                self._abort_ai_request(io_obj)
+                return events
+            self._ai_connect_done = True  # gates the run() send-resume nudge
             self._note_ai_signal()   # watchdog: connect proves the server is reachable
-            if self.ai_pending_request:
-                try:
-                    self.ai_sock.sendall(self.ai_pending_request)
-                    self.ai_pending_request = None
-                except (BlockingIOError, OSError) as e:
-                    events.append(("AI_ERROR", "ai", f"send failed: {e}"))
+            drain_err = self._drain_ai_send()
+            if drain_err:
+                self.print_error(drain_err)
+                self._abort_ai_request(io_obj)
+                return events
+            if self.ai_pending_request is None:
+                # Request fully out — watch for the response now.
+                self.ai_phase = "connected"
+                io_obj.contexts["ai"]["phase"] = "connected"
+            # else: partial send — stay write-watched ("connecting"); the next
+            # writable cycle resumes from ai_send_offset. (The old code used
+            # sendall here: a partial delivery raised BlockingIOError, emitted
+            # an AI_ERROR nobody handled, and deadlocked client and server.)
             return events
 
         # No data (empty recv) = connection closed by server (Connection: close).
@@ -1377,10 +1497,18 @@ class Superhermes:
             try:
                 parsed = json.loads(body_bytes.decode("utf-8", errors="replace"))
                 content_parts = []
+                reasoning_parts = []
                 for choice in parsed.get("choices", []):
                     msg = choice.get("delta") or choice.get("message") or {}
+                    if msg.get("reasoning_content"):
+                        reasoning_parts.append(msg["reasoning_content"])
                     if msg.get("content"):
                         content_parts.append(msg["content"])
+                # Thinking first (its own box), then the answer — same order as
+                # the streaming path renders them.
+                reasoning_text = "".join(reasoning_parts).strip()
+                if reasoning_text:
+                    self.box.print_text_box(LineKind.REASONING, reasoning_text)
                 answer_text = "".join(content_parts).strip()
                 if answer_text:
                     self.print_agent_message(answer_text)
@@ -1421,6 +1549,10 @@ class Superhermes:
                 continue
             for choice in chunk.get("choices", []):
                 d = choice.get("delta") or {}
+                if d.get("reasoning_content"):
+                    # Thinking stream: render into the REASONING box (and keep
+                    # it for the Director payload). Arrives before the answer.
+                    self._stream_reasoning_token(d["reasoning_content"])
                 if d.get("content"):
                     self._stream_agent_token(d["content"])
                 # Tool calls stream as fragments keyed by index; merge them here.
@@ -1664,12 +1796,20 @@ class Superhermes:
             adapter = self._prompt_builder.agent_adapter
             manifest = get_or_create_manifest(adapter)
             if arg.isdigit():
-                found = manifest.get_line(int(arg), display_mode="human")
+                n = int(arg)
+                found = manifest.get_line(n, display_mode="human")
+                header = manifest.get_line_header(n)
+                # Pre-first-request fallback: the numbers on screen came from
+                # the preview (no real record exists yet), whose line map lives
+                # on the frozen snapshot — resolve there instead of failing.
+                if found is None and not getattr(manifest, "_records", None):
+                    pv = getattr(self, "_pi_preview", None)
+                    if pv:
+                        found, header = self._preview_get_line(pv, n)
                 if found is None:
                     text = ("No prompt info part with that number yet — "
                             "run /pi first.")
                 else:
-                    header = manifest.get_line_header(int(arg))
                     text = f"{header or 'part ' + arg}\n\n{found[1]}"
             elif not getattr(manifest, "_records", None):
                 # Pre-first-request preview (see docstring).
@@ -1749,8 +1889,45 @@ class Superhermes:
             # Passing one would double-count it (see render()'s sys-slice skip:
             # the same reasoning applies to a fully-captured history).
             rendered = preview.render(agent=adapter, live_tail=None)
+            # Freeze the preview so its numbered rows stay drillable: the
+            # throwaway manifest's line map dies with it otherwise, and a later
+            # "/pi N" would resolve against the (empty) real manifest and fail.
+            # The wire body + message slices are snapshotted too, because get_line
+            # reads tool schemas / messages / server params from the GLOBAL
+            # capture at call time — which this finally block restores. Keeping a
+            # frozen copy lets _preview_get_line re-fill it on drill-down.
+            self._pi_preview = {
+                "manifest": preview,
+                "wire_body": kwargs,
+                "message_parts": list(prompt_capture.get_message_parts()),
+                "last_chars": len(body),
+            }
             return ("[preview — no request sent yet; this is what the NEXT "
                     "request would contain]\n\n" + rendered)
+        finally:
+            prompt_capture.set_wire_body(saved_body)
+            prompt_capture.set_message_parts(saved_parts)
+            prompt_capture.set_last_prompt_chars(saved_chars)
+
+    def _preview_get_line(self, pv, line_no):
+        """Resolve a numbered part of the frozen pre-first-request preview.
+
+        Mirrors the save/fill/restore isolation of _preview_prompt: the global
+        wire-capture stores are temporarily refilled with the preview's frozen
+        body so get_line can read tool schemas / messages / server params, then
+        restored (a real request may be in flight). Returns (found, header)
+        exactly as _show_prompt_info expects; both None when unresolvable."""
+        from agent import prompt_capture
+        saved_body = prompt_capture.get_wire_body()
+        saved_parts = prompt_capture.get_message_parts()
+        saved_chars = prompt_capture.get_last_prompt_chars()
+        try:
+            prompt_capture.set_wire_body(pv["wire_body"])
+            prompt_capture.set_message_parts(pv["message_parts"])
+            prompt_capture.set_last_prompt_chars(pv["last_chars"])
+            found = pv["manifest"].get_line(line_no, display_mode="human")
+            header = pv["manifest"].get_line_header(line_no)
+            return found, header
         finally:
             prompt_capture.set_wire_body(saved_body)
             prompt_capture.set_message_parts(saved_parts)
@@ -1869,6 +2046,23 @@ class Superhermes:
                 # context dicts are shared by reference across clones, so phase
                 # updates in _ai_read_handler persist between iterations.
                 self.io_obj = io_obj
+
+                # Send-resume safety net: a pending request means the fd MUST
+                # be write-watched (phase stays "connecting" until fully sent),
+                # so level-triggered select should resume partial sends by
+                # itself. This nudge covers a missed writable cycle — a stuck
+                # send once deadlocked the whole turn (2026-12-24 hang).
+                if self.ai_pending_request and self.ai_sock is not None \
+                        and self.agent_streaming \
+                        and getattr(self, "_ai_connect_done", False):
+                    drain_err = self._drain_ai_send()
+                    if drain_err:
+                        self.print_error(drain_err)
+                        self._abort_ai_request(io_obj)
+                    elif (self.ai_pending_request is None
+                            and self.ai_phase == "connecting"):
+                        self.ai_phase = "connected"
+                        io_obj.contexts["ai"]["phase"] = "connected"
 
                 # Stall watchdog: one tick per event-loop iteration (the loop
                 # runs at least every 0.1s via get_events' timeout).

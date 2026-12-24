@@ -217,6 +217,42 @@ def test_pi_without_any_send_shows_preview():
     print("PASS: /pi before first send shows an isolated preview")
 
 
+def test_pi_drill_down_right_after_preview_resolves():
+    # Regression (2026-12-23): drilling into a numbered part IMMEDIATELY after
+    # the pre-first-request preview must resolve. The preview renders its rows
+    # from a throwaway manifest whose line map used to die with it, so "/pi N"
+    # resolved against the (empty) real manifest and said "run /pi first" even
+    # though /pi had just shown numbered rows. The preview now freezes its
+    # manifest + wire capture so its numbers stay drillable.
+    adapter = _real_adapter()
+    app = _Stub(adapter)
+    app.on_submit("/pi")                       # preview: numbered rows appear
+    preview_text = app.box.rendered[-1][1]
+    assert "preview" in preview_text.lower(), preview_text[:200]
+
+    import re
+    # Prefer a composite sub-row (kind "file:" — the split contract's rows);
+    # any numbered row proves the regression is fixed.
+    m = (re.search(r"^\s*(\d+)\s+file:", preview_text, re.M)
+         or re.search(r"^\s*(\d+)\s+\S+:", preview_text, re.M))
+    assert m, f"no numbered rows in preview: {preview_text[:300]}"
+    n = m.group(1)
+
+    app.on_submit(f"/pi {n}")
+    kind, text = app.box.rendered[-1]
+    assert kind == LineKind.INFO, f"drill-down rendered as {kind}"
+    assert "run /pi first" not in text, \
+        f"preview drill-down failed for part {n}: {text[:200]}"
+    assert len(text) > 20, f"part {n} resolved to nothing: {text!r}"
+    assert not app.sent, f"/pi N leaked into the model path: {app.sent}"
+    # Isolation: the drill-down must NOT have added a real record.
+    from agent.prompt_manifest import get_or_create_manifest
+    manifest = get_or_create_manifest(adapter)
+    assert not getattr(manifest, "_records", None), \
+        "drill-down after preview polluted the real manifest"
+    print(f"PASS: /pi {n} resolves right after the preview (frozen line map)")
+
+
 def test_pi_preview_restores_capture_stores():
     # The preview must never clobber the global capture stores (a request may
     # be in flight): save -> fill -> restore. Simulate an in-flight capture.
@@ -443,6 +479,7 @@ def main():
     test_pi_renders_overview_table()
     test_pi_drill_down()
     test_pi_without_any_send_shows_preview()
+    test_pi_drill_down_right_after_preview_resolves()
     test_pi_preview_restores_capture_stores()
     test_pi_drill_down_after_preview_uses_real_manifest()
     test_pi_with_unbuildable_state_degrades_gracefully()
