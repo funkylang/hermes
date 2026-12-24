@@ -25,8 +25,8 @@ def _utf8_bytes(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def rules_block() -> Optional[Tuple[str, str]]:
-    """The shared standing-rules directory as one ``(block, label)`` pair.
+def rules_block() -> Optional[Tuple[str, str, List[Tuple[str, int]], List[str]]]:
+    """The shared standing-rules directory as ``(block, label, sources, slices)``.
 
     Every agent's ``<HERMES_HOME>/rules`` is a symlink to the user-owned shared
     directory (``/home/agents/rules``): one source of truth for all agents.
@@ -36,6 +36,15 @@ def rules_block() -> Optional[Tuple[str, str]]:
     Absent or empty yields None, so prompt bytes are untouched until rules
     exist (same contract as ``memories_file_block``). The label is the resolved
     real path — it names the shared origin for /pi.
+
+    ``sources`` is the per-file provenance ``[(label, bytes), ...]`` in assembly
+    order — one entry per injected file, so /pi can split the single rules row
+    into one row per file (same pattern as the context-files block). The label
+    of each source is that file's resolved real path.
+
+    ``slices`` is the parallel list of each file's exact injected text (the same
+    strings that are joined into ``block``), so /pi can show a single file's
+    content on drill-down without re-parsing the block. Same length as sources.
     """
     try:
         from hermes_constants import get_hermes_home
@@ -43,6 +52,7 @@ def rules_block() -> Optional[Tuple[str, str]]:
         if not rules_dir.is_dir():
             return None
         parts: List[str] = []
+        sources: List[Tuple[str, int]] = []
         for path in sorted(rules_dir.iterdir()):
             if not path.is_file() or path.name.startswith("."):
                 continue
@@ -53,11 +63,12 @@ def rules_block() -> Optional[Tuple[str, str]]:
                 continue
             if content:
                 parts.append(content)
+                sources.append((display_path(str(path.resolve())), _utf8_bytes(content)))
         if not parts:
             return None
         sep = "═" * 46
         block = f"{sep}\nRULES (shared standing rules)\n{sep}\n" + "\n\n".join(parts)
-        return (block, display_path(str(rules_dir.resolve())))
+        return (block, display_path(str(rules_dir.resolve())), sources, list(parts))
     except Exception:
         logger.debug("shared rules block skipped", exc_info=True)
         return None

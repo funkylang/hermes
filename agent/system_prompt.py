@@ -866,9 +866,13 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # user-owned, byte-stable per deployment, identical across agents via the
     # shared directories — the longest-reusable prefix on the server.
     _shared_rules = rules_block()
+    _rules_sources: List[Tuple[str, int]] = []
+    _rules_slices: List[str] = []
     if _shared_rules:
         stable_parts.append(_shared_rules[0])
         stable_sources.append(_shared_rules[1])
+        _rules_sources = list(_shared_rules[2])
+        _rules_slices = list(_shared_rules[3])
     _shared_soul = shared_soul_block()
     if _shared_soul:
         stable_parts.append(_shared_soul[0])
@@ -1056,9 +1060,11 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     # Index-based (never zip): some paths append to a parts list more often than
     # its label list — an index miss must fall back, never drop a text.
     try:
-        # (text, label, annotation, sources, kind); kind = what this part IS
+        # (text, label, annotation, sources, kind, slices); kind = what this part IS
         # (hardcoded | file | generated | summary), assigned where the text is appended.
-        blocks: List[Tuple[str, str, str, List[Tuple[str, int]], str]] = []
+        # slices = optional parallel list of exact per-source text (rules block only;
+        # empty for everything else — the renderer falls back to locating in text).
+        blocks: List[Tuple[str, str, str, List[Tuple[str, int]], str, List[str]]] = []
 
         # Stable: 1:1 labels, EXCEPT the non-workspace path appends
         # coding_trailing_parts without labels — fall back by position.
@@ -1070,7 +1076,14 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
                    "variant is swapped in after the skills index renders."
                    if lbl == "hermes-agent help guidance" else "")
             kind = _part_kind_for_label(lbl)
-            blocks.append((p, lbl, ann, [(lbl, utf8_bytes(p))], kind))
+            # The shared rules block is composite: carry its per-file provenance
+            # AND the exact per-file text slices so /pi can show each file as its
+            # own numbered entry and drill into a single file's content. Matched
+            # by label, not position, so trailing coding parts never inherit it.
+            srcs = _rules_sources if (lbl.endswith("/rules") and _rules_sources) \
+                else [(lbl, utf8_bytes(p))]
+            slices = _rules_slices if (lbl.endswith("/rules") and _rules_slices) else []
+            blocks.append((p, lbl, ann, srcs, kind, slices))
         # Context: 1:1 labels by construction.
         for i, p in enumerate(context_parts):
             if not (p and p.strip()):
@@ -1086,7 +1099,7 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
                        "section per file (listed below in human mode).")
                 srcs = list(_ctx_file_provenance) or [(lbl, utf8_bytes(p))]
                 kind = "summary"
-            blocks.append((p, lbl, ann, srcs, kind))
+            blocks.append((p, lbl, ann, srcs, kind, []))
         # Volatile: 1:1 labels by construction.
         _vol_annots = {
             "_skills_index": ("Rendered by build_skills_system_prompt() from the active "
@@ -1107,7 +1120,7 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
                 if sk_src:
                     srcs = sk_src
             blocks.append((p, "skills index" if lbl == "_skills_index" else lbl,
-                           _vol_annots.get(lbl, ""), srcs, kind))
+                           _vol_annots.get(lbl, ""), srcs, kind, []))
         agent._system_prompt_blocks = blocks
     except Exception:
         pass  # observability must never break prompt build
@@ -1129,8 +1142,9 @@ def build_system_prompt(agent: Any, system_message: Optional[str] = None) -> str
     try:
         from agent.prompt_manifest import ComponentNode, get_or_create_manifest as _pm_get
         _pm_m = _pm_get(agent)
-        _comps = [ComponentNode(label, text, tuple(srcs), annotation=ann, kind=kind)
-                  for (text, label, ann, srcs, kind) in (getattr(agent, "_system_prompt_blocks", None) or [])
+        _comps = [ComponentNode(label, text, tuple(srcs), annotation=ann, kind=kind,
+                                slices=tuple(slices))
+                  for (text, label, ann, srcs, kind, slices) in (getattr(agent, "_system_prompt_blocks", None) or [])
                   if text and text.strip()]
         if not _comps:
             # Fail open to the previous tier-granular shape.

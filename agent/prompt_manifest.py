@@ -116,6 +116,11 @@ class ComponentNode:
     order — e.g. which files (SOUL.md, AGENTS.md) or generated constants
     make up a part — so /pi can show where the text was loaded from.
 
+    ``slices`` optionally holds the exact text slice for each entry of
+    ``sources`` (same length/order), so /pi can show one source's content on
+    drill-down without re-parsing ``text``. Empty when not available; the
+    renderer then falls back to locating the slice inside ``text``.
+
     ``annotation`` is optional human-mode-only explanatory text: for parts
     built from hardcoded string literals at runtime it says how/when the
     text is constructed. Never shown in raw mode, never part of the prompt.
@@ -126,6 +131,7 @@ class ComponentNode:
     sources: Tuple[Tuple[str, int], ...] = ()
     annotation: str = ""
     kind: str = "generated"  # what this part is: file | generated | hardcoded | summary | user | assistant | tool | ...
+    slices: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -277,6 +283,49 @@ class PromptManifest:
         return utf8_bytes(comp.text) if comp and comp.text else 0
 
     @staticmethod
+    def _slice_for_source(comp: ComponentNode, j: int) -> str:
+        """The exact text slice for source *j* of a composite component.
+
+        Preferred path: the component's parallel ``slices`` list (rules block).
+        Fallback: locate the source inside ``text`` by matching each source's
+        byte-length chunk — used when no slices were captured (context files,
+        skills index). Returns "" when it cannot be located.
+        """
+        if comp.slices and j < len(comp.slices):
+            return comp.slices[j]
+        text = comp.text or ""
+        if not text or j >= len(comp.sources):
+            return ""
+        # Fallback: slice the byte range for source j out of the joined text.
+        # sources[j] = (label, bytes); bytes is that source's own size, so the
+        # start offset is the sum of all earlier sources' sizes. Multibyte-safe:
+        # we cut on encoded boundaries and decode back.
+        enc = text.encode("utf-8")
+        start = sum(sz for _lbl, sz in comp.sources[:j])
+        end = start + comp.sources[j][1]
+        try:
+            return enc[start:end].decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _inner_source_rows(comp: ComponentNode) -> List[Tuple[str, int]]:
+        """Per-source sub-rows for a composite component, else [].
+
+        A component is composite when it carries more than one provenance
+        source, or a single source whose label differs from the component's own
+        description (the latter is the rules/context-files/skills-index case:
+        one outer label, many inner files). Plain parts (one self-referential
+        source) stay a single row. Returns ``[(label, bytes), ...]`` or [].
+        """
+        if not comp.sources:
+            return []
+        base = PromptManifest._cell(comp.description)
+        if len(comp.sources) == 1 and _shorten_paths_in_text(comp.sources[0][0]) == base:
+            return []
+        return [(lbl, chars) for lbl, chars in comp.sources]
+
+    @staticmethod
     def _message_bytes(node: MessageNode) -> int:
         """UTF-8 bytes of one message part (its held raw wire text)."""
         return utf8_bytes(node.raw_text) if node and node.raw_text else 0
@@ -328,10 +377,30 @@ class PromptManifest:
 
             if entry is None:
                 return None
-            seq, kind, idx = entry
+            seq, kind, idx = entry[:3]
             rec = next((r for r in records if r.seq == seq), None)
             if not rec:
                 return None
+
+            # Composite sub-row (one rules file / context file / skill): the
+            # 4th element is the source index within the component. Resolve to
+            # that source's slice of the part text; raw returns the slice, human
+            # adds a header line. Falls back to the whole part when the slice
+            # cannot be located (text not captured or layout changed).
+            if kind == "syssrc":
+                comp = rec.system_components[idx]
+                j = entry[3]
+                if j >= len(comp.sources):
+                    return None
+                slabel, sbytes = comp.sources[j]
+                slice_text = self._slice_for_source(comp, j)
+                if display_mode == "raw":
+                    return seq, slice_text if slice_text else "  text not available (not captured)"
+                head = (f"[{self._cell(_shorten_paths_in_text(slabel))} "
+                        f"({sbytes:,} bytes) — part of {self._cell(comp.description)}]")
+                if not slice_text:
+                    return seq, head + "\n  text not available (not captured)"
+                return seq, head + "\n\n" + slice_text
 
             if kind == "sys":
                 comp = rec.system_components[idx]
@@ -587,10 +656,25 @@ class PromptManifest:
                 rows: List[List[str]] = []
 
                 for i, comp in enumerate(rec.system_components):
-                    n += 1
-                    line_map[n] = (rec.seq, "sys", i)
-                    rows.append([str(n), comp.kind + ":", self._cell(comp.description),
-                                 f"{self._component_bytes(comp):,}"])
+                    # Composite parts (rules dir, context files, skills index)
+                    # expand into one numbered sub-row per source; plain parts
+                    # stay a single row. Sub-rows resolve via get_line to their
+                    # slice of the part text. Each sub-source IS one file, so the
+                    # sub-row kind is "file" (the parent's "summary" describes the
+                    # old collapsed shape, not the individual rows).
+                    inner = self._inner_source_rows(comp)
+                    if inner:
+                        for j, (slabel, sbytes) in enumerate(inner):
+                            n += 1
+                            line_map[n] = (rec.seq, "syssrc", i, j)
+                            rows.append([str(n), "file:",
+                                         self._cell(_shorten_paths_in_text(slabel)),
+                                         f"{sbytes:,}"])
+                    else:
+                        n += 1
+                        line_map[n] = (rec.seq, "sys", i)
+                        rows.append([str(n), comp.kind + ":", self._cell(comp.description),
+                                     f"{self._component_bytes(comp):,}"])
 
                 # Server parameters + tool schemas from the CAPTURED wire body
                 # (in-memory copy of the SDK's own serialized request — same
